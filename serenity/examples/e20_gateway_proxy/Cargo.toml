@@ -1,0 +1,22 @@
+[package]
+name = "e20_gateway_proxy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies.serenity]
+path = "../../"
+default-features = false
+features = [
+    "client",
+    "gateway",
+    "gateway_proxy",
+    "rustls_backend",
+    "model",
+    "cache",
+]
+
+[dependencies]
+tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

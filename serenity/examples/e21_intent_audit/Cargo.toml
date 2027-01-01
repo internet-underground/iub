@@ -1,0 +1,24 @@
+[package]
+name = "e21_intent_audit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies.serenity]
+path = "../../"
+default-features = false
+features = [
+    "client",
+    "gateway",
+    "gateway_proxy",
+    "rustls_backend",
+    "model",
+    "cache",
+]
+
+[dependencies]
+tokio = { version = "1.0", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }

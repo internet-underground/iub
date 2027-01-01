@@ -1,0 +1,9 @@
+﻿[package]
+name = "iub"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serenity = { path = "serenity", features = ["client", "gateway", "model", "http", "rustls_backend"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
