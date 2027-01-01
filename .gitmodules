@@ -1,0 +1,4 @@
+[submodule "poise"]
+	path = poise
+	url = https://github.com/serenity-rs/poise.git
+	branch = current

@@ -6,4 +6,8 @@ publish = false
 
 [dependencies]
 serenity = { path = "serenity", features = ["client", "gateway", "model", "http", "rustls_backend"] }
+poise = { path = "poise" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[patch.crates-io]
+serenity = { path = "serenity" }
