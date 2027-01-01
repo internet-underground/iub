@@ -1,5 +1,115 @@
-﻿# IUB
+# Internet Underground Bot (IUB)
 
-Rust Discord bot project using the local Serenity source in `./serenity`.
+Negira / Kazuhiro Tokumoto
 
-Run with `cargo run`.
+Rust、Tokio、SQLite、ローカルの Serenity 0.12.5 と Poise 0.7.1 を使用する Discord Bot です。1 プロセス、1 Guild、1 つの Bot 専用発行 CA を単位に運用します。
+
+## 取得とビルド
+
+最近の安定版 Rust と Cargo、C コンパイラ、OpenSSL 開発ライブラリを用意します。SQLite は同梱版です。テストには OpenSSL CLI も必要です。
+
+```sh
+git clone --recurse-submodules https://github.com/internet-underground/iub.git
+cd iub
+git submodule update --init --recursive
+cargo build --locked --release --bin iub
+```
+
+既に取得済みの場合はリポジトリ内でサブモジュールの更新から始めます。Serenity は SOCKS5 対応のローカルソースです。Poise はリポジトリが指定するコミットを使います。
+
+## 環境変数と旧設定からの移行
+
+[.env.example](.env.example) に全項目と設定例があります。実行ディレクトリで初回だけ次の操作を行い、空欄の ID と実際のパスを設定してください。
+
+```sh
+umask 077
+test -e .env || cp .env.example .env
+chmod 600 .env
+```
+
+- 同名のプロセス環境変数が `.env` より優先されます。全項目を環境から渡す場合、ファイルは不要です。Bot トークンはサービスの秘密情報管理機能から `DISCORD_TOKEN` に注入できます。ログやコマンド引数に含めないでください。
+- ファイルは 1 行 1 項目の `KEY=value` 形式です。行頭の `#` はコメントで、値全体を単一または二重引用符で囲めます。変数展開、行末コメント、`export`、重複・未知の項目には対応しません。相対パスはプロセスの作業ディレクトリ基準です。本番には絶対パスを推奨します。
+- 旧 `iub.json` の読み込みは廃止しました。既存の Guild・ロール ID、CA と DB のパス、更新・失効設定を対応する環境変数に移してください。特に `IUB_DATABASE` は既存 DB を指定してください。別名で起動すると失効履歴のない新しい DB が作られます。
+- `IUB_DELEGATION_DIR` と `IUB_GATEWAY_PROXY` は任意です。管理者 CA を運用中は受け渡しディレクトリを維持してください。既存の公開同意を有効にする場合は `IUB_ALLOW_PUBLIC_CERTIFICATES=true` を明示します。例の `false` では第三者の検索・閲覧・取得を停止し、本人の設定は保持します。
+- 設定変更は再起動で反映します。非秘密設定の変更時には保留中の署名チャレンジを破棄します。運用ログは標準エラーに出力し、監査記録はログレベルに関係なく保存します。
+
+## Discord の設定
+
+1. Discord Developer Portal でアプリケーションと Bot を用意し、Server Members Intent を有効にします。対象 Guild に `bot` と `applications.commands` のスコープで導入します。
+2. Discord の開発者モードで Guild、所有者、Administrator、Moderator の ID をコピーし、対応する `DISCORD_*` 項目に設定します。Owner は実際の Guild 所有者です。両ロールは対象 Guild の通常ロールを指定し、Administrator ロールには Discord の Administrator 権限が必要です。Bot 自身にこのロールを付与する必要はありません。
+3. `DISCORD_TOKEN` には `Bot ` 接頭辞を付けずに指定します。起動時に REST で Bot、Guild、Owner、ロールを確認します。接続後、このアプリの対象 Guild 内のコマンド一覧を登録し直します。
+4. Gateway プロキシが必要なら `IUB_GATEWAY_PROXY` に `socks5h://127.0.0.1:1080` などを指定します。`socks5h` はプロキシ側、`socks5` はローカル側で名前解決します。Discord REST と添付取得にはこの Gateway 設定は適用されません。
+
+## CA ファイルの配置
+
+管理者が事前に用意する鍵・証明書は以下の 3 点です。**Root CA の秘密鍵は隔離された管理環境に保管し、Bot の実行ユーザーから一切アクセスできないようにします。** Bot 用の設定項目はありません。
+
+| 環境変数 | ファイル | 条件 |
+|---|---|---|
+| `IUB_ROOT_CA_CERT` | Root CA 公開証明書 | PEM 1 枚、自己署名、CA:TRUE、keyCertSign、cRLSign |
+| `IUB_ISSUER_CERT` | Bot 専用中間 CA 公開証明書 | PEM 1 枚、Root 直下、CA:TRUE、pathlen:0、keyCertSign、cRLSign |
+| `IUB_ISSUER_KEY` | 上記の中間 CA の既存秘密鍵 | 対応する P-384 鍵。暗号化なしの PEM または DER |
+
+公開証明書には `.crt`、秘密鍵には `.key` など用途が分かるファイル名を使ってください。Bot は証明書と鍵を生成・上書きしません。秘密鍵はリポジトリ外でサービスアカウントだけが読み取れるようにし、Unix では所有者を確認してモード `0400` などを指定します。公開証明書も Bot には読み取りのみを許可してください。発行方式は `ECDSA_P384_SHA384` のみで、未対応の方式では起動しません。
+
+### 失効リスト
+
+- `IUB_ROOT_CRL` は Root CA 管理者が配布する署名済みの完全 CRL（PEM）です。起動前に配置し、次回更新時刻より前に管理者が原子的に差し替えます。Bot は起動時と証明書検証時に再読込し、発行者、署名、更新時刻、中間 CA の失効を確認します。
+- `IUB_ISSUER_CRL` は中間 CA が署名する CRL の出力先です。初回は未作成で構いません。起動時と `IUB_CRL_REFRESH_SECONDS` ごとに DB から生成し、一時ファイルを経由して置き換えます。例は 3,600 秒で、有効期間は最長 1 日です。DB の失効は直ちに認証に反映され、ファイルの反映は次回更新時です。`/ca crl` はその時点の DB から生成します。
+- 入力と出力は別のパスを指定してください。Bot は Root CRL を署名・ダウンロードしません。管理者用 CA の申請・失効は [管理手順](DELEGATION.md) を参照してください。
+
+## 起動とデータ管理
+
+```sh
+umask 077
+./target/release/iub
+```
+
+DB、監査ログ、CRL、委任用の親ディレクトリは必要に応じて作成します。サービスアカウントが作成できないシステム領域では事前に保存先を用意します。設定、必須ファイル、CA チェーン、鍵、Root CRL、SQLite、Discord の検証に失敗すると、エラーを表示して終了します。トークン、PIN、秘密鍵の内容は診断に含めません。
+
+- `IUB_DATABASE` にユーザー、証明書、認証、失効、監査履歴などを保存します。`IUB_AUDIT_LOG` は別の SQLite ファイルです。過去の監査記録も取り込み、以後は同じトランザクションで `records` に記録します。例として `sqlite3 -readonly /var/log/iub/audit.sqlite3 'SELECT * FROM records ORDER BY id DESC LIMIT 20;'` で直近の記録を確認できます。
+- バックアップ前にサービスを停止し、両 DB と関連ファイル、委任管理ファイルを一緒に退避します。復元時は Guild と発行 CA が一致する組み合わせを使用してください。過去のバックアップを戻す場合は失効履歴の欠落がないことを確認します。初回移行時は有効な旧セッションを引き継ぎ、旧チャレンジを破棄します。
+- 利用者の証明書は有効なうちに `/ca renew` で更新します。Bot 中間 CA の更新は、停止とバックアップの後に管理者が実施します。DB は Guild と中間 CA 証明書の SHA-256 に紐付いており、同じ鍵でも証明書の差し替えには移行が必要です。自動ローテーションは未実装です。旧 CA の失効情報・CRL 配布を維持する移行計画を用意し、DB の紐付けを手動で削除しないでください。
+
+## トラブルシューティング
+
+| 症状 | 確認箇所 |
+|---|---|
+| 未設定・形式不正 | 作業ディレクトリ、空のプロセス環境変数、ID の重複、アルゴリズム名 |
+| CA 検証失敗 | システム時刻、PEM 形式、Root 署名、Basic Constraints、Key Usage、SKI・AKI、鍵ペア |
+| Root CRL エラー | Root 発行の最新の完全 CRL、署名、nextUpdate、中間 CA の失効状態 |
+| SQLite・CRL 出力失敗 | 親ディレクトリの権限と容量、入出力の重複、別 CA の既存ファイル、DB の紐付け |
+| Discord 接続失敗 | トークン、REST 到達性、Guild 参加、実際の所有者とロール、Intent、Gateway プロキシ |
+
+## 証明書の名前
+
+CSR に CN が 1 件あれば採用します。未指定・空文字のときは Discord のグローバル表示名を使い、表示名もなければユーザー名を使います。Guild のニックネームは使いません。複数の CN、64 文字超、前後の空白、制御文字、不正な文字や双方向制御文字などは拒否します。CN は本人の識別や権限判定には使いません。UID は必ず Discord User ID を使用します。CSR の UID や要求拡張は採用しません。
+
+通常の `/ca issue` と `/ca renew` は管理者でも CA:FALSE 固定です。管理者用の中間 CA は [Root CA 管理手順](DELEGATION.md) に従って別途申請します。
+
+## 利用方法
+
+- 初回は `/ca issue` に端末で作成した PKCS#10 CSR（PEM または DER、設定上限は最大 16 KiB）を添付します。**秘密鍵や PIN を Discord に入力・添付しないでください。** CN と Discord UID の記載に同意するとチャレンジが届きます。
+- 表示された `IUB:v3:` から始まる 1 行を改行なしで端末上で署名し、指定時間内（既定 600 秒）に `/verify signature:署名結果` を送信します。CSR の再添付やシリアル番号の入力は不要です。署名確認後に発行と認証登録が完了します。有効期間は既定 365 日、最長 365 日かつ CA 期限内です。証明書と番号を保存してください。
+- チャレンジは Guild、Discord User ID、公開鍵の SHA-256 指紋、用途、対象番号、有効日数、期限、乱数、CN の SHA-256 値を含みます。最新の 1 件だけ有効で、失敗時も使用済みになります。以下は端末上の既存鍵を使う例です。
+
+```sh
+printf '%s' "$CHALLENGE" | openssl dgst -sha384 -sign "$USER_KEY_PATH" | xxd -p -c 256
+```
+
+- 通常操作には Discord ID と登録状態を使い、定期的な再署名は求めません。登録証明書の失効・期限切れ、Guild 脱退で認証は無効です。記録済みの参加日時が変わった場合も解除します。再認証は `/verify` で開始し、登録が解除された場合は `/verify serial:番号` で有効な本人の証明書を指定します。返信は本人限定です。
+- `/info` の public はプロフィールの名前と UID、`/ca inspect` の public は個別の証明書全体と失効状態の公開を制御します。ともに初期状態は非公開です。公開先は Guild 内の認証済みメンバーです。証明書の公開にはサーバー側の許可も必要です。`/ca search` はユーザー指定、`/ca list` は本人用です。ページは 0 から始まります。
+- `/ca download` で PEM または DER を取得し、`/ca verify` で登録済み証明書を検証します。`/ca renew` には有効な本人の旧証明書番号と CSR が必要です。旧証明書と登録鍵の両方に一致すれば追加署名なしで更新します。変更時は新鍵の署名確認が済むまで旧証明書と認証状態を維持します。更新後は新証明書に認証を引き継ぎます。`/ca revoke` で失効すると紐づく認証も無効になります。
+- `/ca root`、`/ca chain`、`/ca crl`、`/ca status` で CA 情報を確認します。ここで取得する CRL は Bot 専用中間 CA のもので、要求時に署名され、公開同意にかかわらず全失効シリアルと失効日時を含みます。氏名や UID は CRL に記載しません。
+
+## オフライン検証
+
+```sh
+cargo fmt --check
+cargo check
+cargo clippy --all-targets --no-deps -- -D warnings
+cargo test
+sh tests/offline.sh
+```
+
+最後のスクリプトは OpenSSL CLI と Cargo キャッシュ内の rustls 0.22.4 と rustls-webpki 0.102.8 の公開テスト資材を利用します。通常スキップする CA 結合テストを含め、Discord に接続せず検証します。テスト専用に中間 CA と利用者で同じ公開済みテスト鍵を使い、CSR の CA 要求が無視されることも確認します。テスト資材を運用に使わないでください。

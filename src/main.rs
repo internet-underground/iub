@@ -1,3 +1,162 @@
-﻿fn main() {
-    println!("Hello, World!");
+mod ca;
+mod config;
+use config::Config;
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
+mod auth;
+mod commands;
+mod db;
+mod delegate;
+mod permissions;
+mod runtime;
+use serenity::all::*;
+use std::sync::{Arc, Mutex};
+struct State {
+    config: Config,
+    ca: ca::Ca,
+    db: Mutex<rusqlite::Connection>,
+    http: reqwest::Client,
+}
+type Data = Arc<State>;
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    if let Err(reason) = run().await {
+        eprintln!("IUB 停止。{reason}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+async fn run() -> Result<()> {
+    let config::Startup {
+        config,
+        token,
+        proxy,
+    } = config::Startup::load()?;
+    runtime::prepare(&config)?;
+    let guild = GuildId::new(config.guild);
+    let ca = ca::Ca::load(&config)?;
+    let raw = serde_json::to_vec(&config)?;
+    let db =
+        Mutex::new(db::open(&config, &ca, &raw).map_err(|e| format!("SQLite 初期化失敗。{e}"))?);
+    let discord = Http::new(&token);
+    runtime::discord(&discord, &config).await?;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|_| "添付取得用 HTTP クライアントを初期化できません")?;
+    let data = Arc::new(State {
+        config,
+        ca,
+        db,
+        http,
+    });
+    runtime::publish_crl(&data).map_err(|e| format!("中間 CA の CRL 初期化失敗。{e}"))?;
+    if data.config.level >= config::Level::Info {
+        eprintln!("CA、CRL、DB、Discord の起動前検証に成功しました。");
+    }
+    let monitor = data.clone();
+    let framework = poise::Framework::<Data, Error>::builder()
+        .options(poise::FrameworkOptions {
+            commands: commands::all(),
+            on_error: |err| {
+                Box::pin(async move {
+                    if let Some(ctx) = err.ctx() {
+                        let _ = ctx
+                            .send(poise::CreateReply::default().ephemeral(true).content(
+                                "処理できません。認証、権限、入力内容を確認してください。",
+                            ))
+                            .await;
+                    } else {
+                        eprintln!("イベント処理またはコマンド登録に失敗しました。")
+                    }
+                })
+            },
+            event_handler: |fw, event| {
+                Box::pin(async move {
+                    let data = fw.user_data;
+                    match event {
+                        FullEvent::GuildUpdate { new_data, .. }
+                            if new_data.id.get() == data.config.guild =>
+                        {
+                            let mut db = data.db.lock().map_err(|_| "db")?;
+                            let tx = db.transaction()?;
+                            let owner = new_data.owner_id.to_string();
+                            if tx.execute(
+                                "INSERT INTO settings VALUES('owner',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",
+                                [&owner],
+                            )? > 0
+                            {
+                                db::audit(&tx, "discord", "owner", &owner)?;
+                            }
+                            tx.commit()?;
+                        }
+                        FullEvent::GuildMemberUpdate { event, .. }
+                            if event.guild_id.get() == data.config.guild =>
+                        {
+                            let level = permissions::role(&data.config, &event.roles);
+                            let mut db = data.db.lock().map_err(|_| "db")?;
+                            let tx = db.transaction()?;
+                            db::track(&tx, &event.user.id.to_string(), level)?;
+                            if level != "administrator"
+                                && tx
+                                    .query_row(
+                                        "SELECT value<>? FROM settings WHERE key='owner'",
+                                        [event.user.id.to_string()],
+                                        |r| r.get::<_, bool>(0),
+                                    )
+                                    .unwrap_or(false)
+                            {
+                                delegate::lost(&tx, &event.user.id.to_string())?;
+                            }
+                            tx.commit()?;
+                        }
+                        FullEvent::GuildMemberRemoval { guild_id, user, .. }
+                            if guild_id.get() == data.config.guild =>
+                        {
+                            let mut db = data.db.lock().map_err(|_| "db")?;
+                            let tx = db.transaction()?;
+                            let uid = user.id.to_string();
+                            db::track(&tx, &uid, "left")?;
+                            db::leave(&tx, &uid)?;
+                            tx.commit()?;
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            },
+            ..Default::default()
+        })
+        .setup(move |ctx, _, fw| {
+            Box::pin(async move {
+                if data.config.delegation_dir.is_some() {
+                    let owner = data.config.owner.to_string();
+                    let db = data.db.lock().map_err(|_| "db")?;
+                    db.execute("INSERT OR REPLACE INTO settings VALUES('owner',?)", [owner])?;
+                }
+                poise::builtins::register_in_guild(ctx, &fw.options().commands, guild).await?;
+                Ok(data)
+            })
+        })
+        .build();
+    let mut builder = ClientBuilder::new_with_http(
+        discord,
+        GatewayIntents::GUILDS | GatewayIntents::GUILD_MEMBERS,
+    )
+    .framework(framework);
+    if let Some(proxy) = proxy {
+        builder = builder.proxy(proxy)
+    }
+    let mut client = builder
+        .await
+        .map_err(|_| "Discord クライアント初期化失敗。Gateway 設定を確認してください")?;
+    let refresh = tokio::spawn(runtime::refresh(monitor.clone()));
+    let worker = tokio::spawn(delegate::monitor(monitor, client.http.clone()));
+    let result = client.start().await;
+    worker.abort();
+    refresh.abort();
+    result.map_err(|_| "Discord Gateway 接続失敗。Intent とプロキシ設定を確認してください")?;
+    Ok(())
 }

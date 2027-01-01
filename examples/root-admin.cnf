@@ -1,0 +1,27 @@
+# Offline only. Run from the authoritative OpenSSL Root CA directory.
+[ca]
+default_ca = root
+[root]
+certificate = root.pem
+private_key = $ENV::IUB_ROOT_KEY
+database = index
+new_certs_dir = newcerts
+serial = serial
+crlnumber = crlnumber
+default_crl_days = 1
+default_md = sha384
+copy_extensions = none
+policy = identity
+x509_extensions = delegate
+crl_extensions = root_crl
+unique_subject = no
+[identity]
+commonName = supplied
+userId = supplied
+[delegate]
+basicConstraints = critical,CA:TRUE,pathlen:1
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+[root_crl]
+authorityKeyIdentifier = keyid:always

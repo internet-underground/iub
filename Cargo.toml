@@ -5,9 +5,16 @@ edition = "2021"
 publish = false
 
 [dependencies]
-serenity = { path = "serenity", features = ["client", "gateway", "model", "http", "rustls_backend"] }
+openssl = "0.10"
+openssl-sys = "0.9"
+foreign-types = "0.3"
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serenity = { path = "serenity", features = ["client", "gateway", "model", "http", "rustls_backend", "gateway_proxy"] }
 poise = { path = "poise" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [patch.crates-io]
 serenity = { path = "serenity" }
