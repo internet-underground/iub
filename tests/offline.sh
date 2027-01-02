@@ -1,6 +1,8 @@
 #!/bin/sh
-# Only the published rustls 0.22.4 fixtures. Never use deployment keys here.
+# Public rustls fixtures and optional temporary PQ test keys only.
 set -eu
+umask 077
+mode=${1:-}
 set -- "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/rustls-0.22.4/src/testdata
 test -f "$1/nistp384key.der"
 k=$1
@@ -47,4 +49,8 @@ openssl x509 -req -in issuer.csr -CA root.pem -CAkey "$k/nistp256key.der" -days 
 openssl req -new -key "$k/nistp521key.der" -subj /CN=badKey -out other.csr
 openssl x509 -req -in other.csr -CA root.pem -CAkey "$k/nistp256key.der" -days 2 -set_serial 5 -extfile ca.cnf -extensions ext -out other.pem
 )
-IUB_TEST_OLD_SPKI="$k/../../../rustls-webpki-0.102.8/tests/signatures/ecdsa_p384.spki.der" IUB_TEST_DIR="$d" IUB_TEST_FIXTURE_KEY="$k/nistp384key.der" cargo test -- --include-ignored
+IUB_TEST_OLD_SPKI="$k/../../../rustls-webpki-0.102.8/tests/signatures/ecdsa_p384.spki.der" IUB_TEST_DIR="$d" IUB_TEST_FIXTURE_KEY="$k/nistp384key.der" cargo test -- --include-ignored --skip pq_issuers
+
+if [ "$mode" = "--pq" ]; then
+    sh tests/pq.sh "$d" "$k/nistp256key.der"
+fi

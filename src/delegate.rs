@@ -68,11 +68,11 @@ pub fn submit(db: &Connection, id: &str, sig: &str) -> Result<String> {
                 params![rid, id, cn, request, msg, sig],
             )?;
             db::audit(db, id, "delegate_pending", &rid)?;
-            return Ok(format!("Root CA 管理者の承認待ちです。申請番号 {rid}"));
+            return Ok(format!("Root CA 管理者の承認待ちです。承認後は `/ca delegate request:{rid}` で取得してください。"));
         }
     }
     db::audit(db, id, "delegate_proof_failed", id)?;
-    Ok("署名を確認できません。申請をやり直してください。".into())
+    Ok("署名を確認できません。`/ca delegate csr:request.csr consent:true` からやり直してください。".into())
 }
 pub fn lost(db: &Connection, id: &str) -> Result<()> {
     db.execute("DELETE FROM delegate_proofs WHERE uid=?", [id])?;

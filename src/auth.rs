@@ -44,17 +44,49 @@ pub fn instructions(msg: &str, seconds: u32, delegate: bool) -> Result<String> {
         format!("{seconds}秒")
     };
     let folder = if delegate { "delegate" } else { "user" };
+    let (title, retry) = if delegate {
+        ("中間 CA 申請を続けます", "/ca delegate")
+    } else if msg.contains(":renew:") {
+        (
+            "鍵の変更を続けます。新しい CSR を作った鍵を使います",
+            "/ca renew",
+        )
+    } else if msg.contains(":reauth:") {
+        ("再認証を続けます。対象証明書の鍵を使います", "/verify")
+    } else {
+        (
+            "CSR を受け取りました。証明書の発行はまだ完了していません",
+            "/ca issue",
+        )
+    };
     Ok(format!(
-        r#"**鍵の確認（{limit}以内・1回限り）**
-Windows は MSYS2 MSYS、Linux・macOS はターミナルで実行します。導入と鍵作成は `/guide` を参照してください。
-CSR と同じ鍵を使ってください。保存先を変えた場合は下のパスを修正します。
-```sh
-( set -o pipefail; k="$HOME/.iub/{folder}/user.key"; s=$(printf %s '{msg}' | openssl dgst -sha384 -sign "$k" | od -An -v -tx1 | tr -d '[:space:]') && test -n "$s" && printf '%s\n' "$s" )
-```
-端末でパスフレーズを入力し、出力された英数字1行だけを `{command}` の **signature** 欄に貼って送信します。他の欄は空で OK です。
-秘密鍵・PIN・パスフレーズは送信禁止です。
+        r#"**{title}**
+あと 1 回、手元の鍵で作った署名を送ると確認できます。**{limit}以内・1回限り**。鍵の作り直しは不要です。
 
-ハードウェア鍵用の署名対象（改行なし、SHA-384、DER 署名を16進数で提出）
+**① CSR を作った PC で端末を開く**
+・Windows はスタートから「MSYS2 MSYS」を開き、次の 1 行を貼って Enter（PowerShell は使いません）。
+```sh
+export HOME="$(cygpath -u "$USERPROFILE")"
+```
+・Mac は ⌘＋スペースで「ターミナル」を検索して開きます。
+・Linux はアプリ一覧から「端末」を開きます。
+
+**② 使う秘密鍵を指定する**
+手順書どおりなら下を端末に貼って Enter。別の場所なら引用符内を自分の鍵のパスに変更します。選ぶのは CSR を作ったときの鍵です。
+```sh
+k="$HOME/.iub/{folder}/user.key"
+```
+**③ 同じ端末で署名する**
+下の枠を丸ごとコピーして貼り付け、Enter。パスフレーズを求められたら端末に入力して Enter。入力中に文字が見えなくても正常です。
+```sh
+( set -o pipefail; s=$(printf %s '{msg}' | openssl dgst -sha384 -sign "${{k:?}}" | od -An -v -tx1 | tr -d '[:space:]') && test -n "$s" && printf '%s\n' "$s" )
+```
+**④ Discord に戻る**
+端末に出た **30 から始まる長い英数字**だけを末尾までコピー（折り返しも含む）。このサーバーで `{command}` を選び、**signature** 欄に貼って送信。他の欄は空で OK です。**秘密鍵・PIN・パスフレーズは送信禁止。**
+
+ファイルが見つからない場合は②のパスを確認。期限切れ・送信失敗時は `{retry}` から再開。OpenSSL の導入は添付の手順 1 を参照してください。
+
+ハードウェア鍵の場合のみ、下の 1 行を改行なしで SHA-384 署名し、DER 署名を16進数で④へ。
 ```
 {msg}
 ```"#
@@ -212,7 +244,7 @@ impl Auth<'_> {
     fn failed(&self) -> Result<Outcome> {
         db::audit(self.db, self.id, "auth_failed", "proof")?;
         Ok(Outcome::Text(
-            "署名が一致しないか期限切れです。申請または再認証をやり直してください。".into(),
+            "署名が一致しないか期限切れです。新規なら `/ca issue`、更新なら `/ca renew` で CSR を再提出、再認証なら `/verify` で新しい署名対象を取得してください。".into(),
         ))
     }
     pub fn verify(&self, serial: Option<&str>, signature: Option<&str>) -> Result<Outcome> {
@@ -296,7 +328,7 @@ impl Auth<'_> {
                     .unwrap_or(false) =>
             {
                 self.register(s)?;
-                Outcome::Text("再認証しました。".into())
+                Outcome::Text("再認証しました。`/ca list` で証明書を確認できます。".into())
             }
             _ => return self.failed(),
         };
@@ -324,5 +356,7 @@ fn portable_signing_instructions() {
         assert!(text.encode_utf16().count() <= 2000);
         assert!(text.contains(&format!("$HOME/.iub/{folder}/user.key")));
         assert!(text.contains("od -An -v -tx1"));
+        assert!(text.contains("signature") && text.contains("30 から始まる"));
+        assert!(text.find("② 使う").unwrap() < text.find("③ 同じ").unwrap());
     }
 }

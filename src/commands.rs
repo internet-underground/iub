@@ -1,4 +1,4 @@
-use crate::{auth, db, permissions, Data, Error, Result, State};
+use crate::{auth, db, permissions, steps, Data, Error, Result, State};
 use poise::CreateReply;
 use rusqlite::{params, Connection};
 use serenity::all::{Attachment, CreateAttachment, User};
@@ -25,7 +25,8 @@ async fn guide(ctx: Context<'_>) -> Result<()> {
     if ctx.guild_id().map(|g| g.get()) != Some(ctx.data().config.guild) {
         return Err("guild".into());
     }
-    ctx.send(file("添付の手順書を開いて、お使いの OS の欄から始めてください。Windows は MSYS2 MSYS、Linux・macOS はターミナルを使います。\n申請は /ca issue に request.csr だけを添付します。user.key は端末から出さないでください。","IUB-guide.txt",include_bytes!("../USER_GUIDE.md").to_vec())).await?;
+    ctx.send(steps::with_guide(message(steps::preparation("ca issue"))))
+        .await?;
     Ok(())
 }
 async fn execute(
@@ -91,7 +92,7 @@ async fn execute(
         {
             tx.commit()?;
             return Ok(message(
-                "鍵の準備は /guide、初回登録は /ca issue、有効な証明書での再認証は /verify を使用してください。",
+                "初回は `/ca issue` に CSR を添付してください。再認証は `/verify serial:証明書番号` です。",
             ));
         }
         let response = op(&tx, &state, &actor)?;
@@ -99,6 +100,14 @@ async fn execute(
         Ok(response)
     })
     .await??;
+    let reply = if matches!(
+        ctx.command().qualified_name.as_ref(),
+        "ca issue" | "ca renew" | "ca delegate" | "verify"
+    ) {
+        steps::with_guide(reply)
+    } else {
+        reply
+    };
     ctx.send(reply).await?;
     Ok(())
 }
@@ -115,7 +124,7 @@ fn response(out: auth::Outcome) -> CreateReply {
     match out {
         auth::Outcome::Text(text) => message(text),
         auth::Outcome::Issued(serial, pem) => file(
-            format!("発行・登録完了。追加の署名は不要です。証明書とシリアル番号 {serial} を保存してください。"),
+            format!("発行・登録完了。certificate.pem を鍵と同じフォルダーに保存してください。追加署名は不要です。\nDiscord で確認 → `/ca verify serial:{serial}`\n再取得 → `/ca download serial:{serial}`\n保存先の端末で内容を確認できます。\n```sh\nopenssl x509 -in certificate.pem -noout -subject -issuer -serial -dates\n```"),
             "certificate.pem",
             pem,
         ),
@@ -145,14 +154,15 @@ async fn info(
     #[description = "自分の名前と UID を認証済みメンバーに公開する"] public: Option<bool>,
 ) -> Result<()> {
     execute(ctx, move |db, _, a| {
-        Ok(message(db::info(
+        let result=db::info(
             db,
             &a.id,
             &user
                 .map(|u| u.id.to_string())
                 .unwrap_or_else(|| a.id.clone()),
             public,
-        )?))
+        )?;
+        Ok(message(format!("{result}\n自分の証明書は `/ca list`、プロフィールを非公開に戻すには `/info public:false`。")))
     })
     .await
 }
@@ -291,6 +301,15 @@ fn delegate_status(
     uid: &str,
     rid: Option<String>,
 ) -> Result<CreateReply> {
+    if rid.is_none()
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM delegates WHERE uid=?)",
+            [uid],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(message(steps::preparation("ca delegate")));
+    }
     let (id, status, cert) = db.query_row(
         "SELECT id,status,cert FROM delegates WHERE uid=? AND (? IS NULL OR id=?)
          ORDER BY rowid DESC LIMIT 1",
@@ -309,11 +328,11 @@ fn delegate_status(
         if matches!(crl.get_by_cert(&x), openssl::x509::CrlStatus::NotRevoked)
             && x.not_after() > &*openssl::asn1::Asn1Time::days_from_now(0)?
         {
-            return Ok(file(id, "delegate.pem", x.to_pem()?));
+            return Ok(file(format!("申請 {id} の証明書を保存して確認してください。\n```sh\nopenssl x509 -in delegate.pem -noout -text\n```"), "delegate.pem", x.to_pem()?));
         }
         return Ok(message("失効または期限切れです。"));
     }
-    Ok(message(format!("{id} / {status}")))
+    Ok(message(format!("{id} / {status}\n状況確認は `/ca delegate request:{id}`。新規申請は添付の手順 5 を参照してください。")))
 }
 /// 新しい CSR で自分の証明書を更新します。
 #[poise::command(slash_command)]
@@ -339,7 +358,7 @@ async fn revoke(
             db::audit(db, &a.id, "admin_revoke", &serial)?;
         }
         db::revoke(db, &a.id, &serial, admin)?;
-        Ok(message("失効しました。"))
+        Ok(message("失効しました。登録証明書を失効した場合は新しい鍵で `/ca issue`、別の有効な証明書があれば `/verify serial:証明書番号` を使用してください。"))
     })
     .await
 }
@@ -351,13 +370,14 @@ async fn search(
     #[description = "ページ番号 (0から)"] page: Option<u32>,
 ) -> Result<()> {
     execute(ctx, move |db, state, a| {
-        Ok(message(db::list(
+        let result=db::list(
             db,
             &a.id,
             &user.id.to_string(),
             page.unwrap_or(0),
             state.config.allow_public,
-        )?))
+        )?;
+        Ok(message(format!("{result}\n見つかった番号で `/ca inspect serial:番号` または `/ca download serial:番号`。")))
     })
     .await
 }
@@ -368,13 +388,16 @@ async fn list(
     #[description = "ページ番号 (0から)"] page: Option<u32>,
 ) -> Result<()> {
     execute(ctx, move |db, state, a| {
-        Ok(message(db::list(
+        let result = db::list(
             db,
             &a.id,
             &a.id,
             page.unwrap_or(0),
             state.config.allow_public,
-        )?))
+        )?;
+        Ok(message(format!(
+            "{result}\n詳細は `/ca inspect serial:番号`、更新手順は `/ca renew`。"
+        )))
     })
     .await
 }
@@ -402,7 +425,11 @@ async fn inspect(
         }
         let (cert, rev) = db::visible(db, &a.id, &serial, state.config.allow_public)?;
         Ok(file(
-            if rev { "失効" } else { "未失効" },
+            if rev {
+                "失効済みです。詳細は添付を確認してください。"
+            } else {
+                "未失効です。期限とチェーンも確認するには `/ca verify serial:番号`。"
+            },
             "details.txt",
             cert.to_text()?,
         ))
@@ -419,9 +446,9 @@ async fn download(
     execute(ctx, move |db, state, a| {
         let (cert, _) = db::visible(db, &a.id, &serial, state.config.allow_public)?;
         Ok(if der.unwrap_or(false) {
-            file("DER", "certificate.der", cert.to_der()?)
+            file("添付を保存したフォルダーで内容を確認できます。\n```sh\nopenssl x509 -inform DER -in certificate.der -noout -subject -issuer -serial -dates\n```", "certificate.der", cert.to_der()?)
         } else {
-            file("PEM", "certificate.pem", cert.to_pem()?)
+            file("添付を保存したフォルダーで内容を確認できます。\n```sh\nopenssl x509 -in certificate.pem -noout -subject -issuer -serial -dates\n```", "certificate.pem", cert.to_pem()?)
         })
     })
     .await
@@ -442,9 +469,9 @@ async fn check(
             .to_string()?;
         Ok(message(
             if db::active(db, &state.ca, &id, &serial).is_ok() {
-                "有効"
+                "有効です。取得は `/ca download serial:番号`。"
             } else {
-                "無効または検証不能"
+                "無効または検証不能です。使用を止め、`/ca inspect serial:番号` と `/ca status` を確認してください。"
             },
         ))
     })
@@ -454,7 +481,7 @@ async fn check(
 #[poise::command(slash_command)]
 async fn root(ctx: Context<'_>) -> Result<()> {
     execute(ctx, |_, state, _| {
-        Ok(file("Root CA", "root.pem", state.ca.root.to_pem()?))
+        Ok(file("信頼する前に、管理者から別経路で取得した指紋と照合してください。\n```sh\nopenssl x509 -in root.pem -noout -fingerprint -sha256\n```", "root.pem", state.ca.root.to_pem()?))
     })
     .await
 }
@@ -463,7 +490,7 @@ async fn root(ctx: Context<'_>) -> Result<()> {
 async fn chain(ctx: Context<'_>) -> Result<()> {
     execute(ctx, |_, state, _| {
         Ok(file(
-            "CA chain",
+            "添付を保存したフォルダーで内容を確認できます。\n```sh\nopenssl crl2pkcs7 -nocrl -certfile chain.pem | openssl pkcs7 -print_certs -noout\n```",
             "chain.pem",
             [state.ca.issuer.to_pem()?, state.ca.root.to_pem()?].concat(),
         ))
@@ -475,7 +502,7 @@ async fn chain(ctx: Context<'_>) -> Result<()> {
 async fn crl(ctx: Context<'_>) -> Result<()> {
     execute(ctx, |db, state, a| {
         Ok(file(
-            "CRL",
+            "添付を保存したフォルダーで内容を確認できます。\n```sh\nopenssl crl -in issuer.crl.pem -noout -text\n```",
             "issuer.crl.pem",
             crate::runtime::make_crl(db, &state.ca, &a.id)?,
         ))
@@ -487,7 +514,7 @@ async fn crl(ctx: Context<'_>) -> Result<()> {
 async fn status(ctx: Context<'_>) -> Result<()> {
     execute(ctx, |_, state, _| {
         Ok(message(format!(
-            "中間 CA 有効 / {} / 期限 {}",
+            "中間 CA 有効 / {} / 期限 {}\n証明書チェーンは `/ca chain`、失効リストは `/ca crl`。",
             state.config.algorithm.label(),
             state.ca.issuer.not_after()
         )))

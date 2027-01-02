@@ -97,16 +97,27 @@ impl Algorithm {
         match self {
             Self::EcdsaP384Sha384 => check_curve(key)
                 .map_err(|_| "Bot 発行鍵は有効な ECDSA P-384 鍵である必要があります".into()),
+            Self::PostQuantum(name) => {
+                let expected = std::ffi::CString::new(name)?;
+                // SAFETY: the key and NUL-terminated algorithm name outlive this call.
+                if unsafe { openssl_sys::EVP_PKEY_is_a(key.as_ptr(), expected.as_ptr()) } != 1 {
+                    return Err(format!("IUB_ISSUER_KEY が {name} と一致しません").into());
+                }
+                Ok(())
+            }
         }
     }
-    fn digest(self) -> MessageDigest {
+    // Pure ML-DSA and SLH-DSA require a NULL digest, distinct from EVP_md_null().
+    fn digest(self) -> *const openssl_sys::EVP_MD {
         match self {
-            Self::EcdsaP384Sha384 => MessageDigest::sha384(),
+            Self::EcdsaP384Sha384 => MessageDigest::sha384().as_ptr(),
+            Self::PostQuantum(_) => std::ptr::null(),
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::EcdsaP384Sha384 => "ECDSA P-384 / SHA-384",
+            Self::PostQuantum(name) => name,
         }
     }
 }
@@ -267,8 +278,15 @@ impl Ca {
         let aki = AuthorityKeyIdentifier::new().keyid(true).build(&ctx)?;
         b.append_extension(ski)?;
         b.append_extension(aki)?;
-        b.sign(&self.key, self.algorithm.digest())?;
-        let cert = b.build();
+        let mut cert = b.build();
+        // SAFETY: sign an exclusively owned, initialized X509 with a live key.
+        let target: &mut X509Ref = &mut cert;
+        if unsafe {
+            openssl_sys::X509_sign(target.as_ptr(), self.key.as_ptr(), self.algorithm.digest())
+        } <= 0
+        {
+            return Err(openssl::error::ErrorStack::get().into());
+        }
         self.validate(Some(&cert))?;
         Ok((serial.to_hex_str()?.to_string(), cert))
     }
@@ -292,8 +310,19 @@ impl Ca {
             b.add_revoked(r.build())?;
         }
         b.sort()?;
-        b.sign(&self.key, self.algorithm.digest())?;
-        Ok(b.build()?.to_pem()?)
+        let mut crl = b.build()?;
+        // SAFETY: the fresh CRL is exclusively owned and the signing key is live.
+        let target: &mut X509CrlRef = &mut crl;
+        if unsafe {
+            openssl_sys::X509_CRL_sign(target.as_ptr(), self.key.as_ptr(), self.algorithm.digest())
+        } <= 0
+        {
+            return Err(openssl::error::ErrorStack::get().into());
+        }
+        if !crl.verify(&*self.issuer.public_key()?)? {
+            return Err("発行 CRL の署名検証失敗".into());
+        }
+        Ok(crl.to_pem()?)
     }
 }
 
@@ -301,6 +330,37 @@ impl Ca {
 mod tests {
     use super::*;
     const REQUEST: &[u8] = include_bytes!("../tests/data/request.csr");
+    #[test]
+    #[ignore = "requires tests/pq.sh"]
+    fn pq_issuers() -> Result<()> {
+        let dir = std::env::var("IUB_TEST_DIR")?;
+        let mut c = Config::fixture();
+        c.root = format!("{dir}/root.pem");
+        c.root_crl = format!("{dir}/preflight.crl");
+        let user = csr(REQUEST, "alice")?.key;
+        for name in crate::config::PQ_NAMES {
+            eprintln!("Testing {name}");
+            c.key = format!("{dir}/{name}.key");
+            c.issuer = format!("{dir}/{name}.pem");
+            c.algorithm = if name == "ML-DSA-65" {
+                "ML-DSA-44"
+            } else {
+                "ML-DSA-65"
+            }
+            .parse()?;
+            assert!(Ca::load(&c).err().unwrap().to_string().contains("一致"));
+            c.algorithm = name.parse()?;
+            let ca = Ca::load(&c)?;
+            let (serial, cert) = ca.issue("42", "alice", &user, 1)?;
+            let pem = ca.crl(1, vec![(serial, 1_700_000_000)])?;
+            let crl = X509Crl::from_pem(&pem)?;
+            assert!(matches!(crl.get_by_cert(&cert), CrlStatus::Revoked(_)));
+            assert!(crl.verify(&*ca.issuer.public_key()?)?);
+            fs::write(format!("{dir}/{name}.leaf"), cert.to_pem()?)?;
+            fs::write(format!("{dir}/{name}.crl"), pem)?;
+        }
+        Ok(())
+    }
     #[test]
     fn cn_policy() -> Result<()> {
         let empty = X509Name::builder()?.build();

@@ -8,7 +8,7 @@ Rust、Tokio、SQLite、ローカルの Serenity 0.12.5 と Poise 0.7.1 を使�
 
 ## 取得とビルド
 
-最近の安定版 Rust と Cargo、C コンパイラ、OpenSSL 開発ライブラリを用意します。SQLite は同梱版です。テストには OpenSSL CLI も必要です。
+最近の安定版 Rust と Cargo、C コンパイラ、OpenSSL 3.0 以降の開発ライブラリを用意します。SQLite は同梱版です。テストには OpenSSL CLI も必要です。
 
 ```sh
 git clone --recurse-submodules https://github.com/internet-underground/iub.git
@@ -53,9 +53,32 @@ chmod 600 .env
 |---|---|---|
 | `IUB_ROOT_CA_CERT` | Root CA 公開証明書 | PEM 1 枚、自己署名、CA:TRUE、keyCertSign、cRLSign |
 | `IUB_ISSUER_CERT` | Bot 専用中間 CA 公開証明書 | PEM 1 枚、Root 直下、CA:TRUE、pathlen:0、keyCertSign、cRLSign |
-| `IUB_ISSUER_KEY` | 上記の中間 CA の既存秘密鍵 | 対応する P-384 鍵。暗号化なしの PEM または DER |
+| `IUB_ISSUER_KEY` | 上記の中間 CA の既存秘密鍵 | IUB_CA_ALGORITHM と一致する鍵。暗号化なしの PEM または DER |
 
-公開証明書には `.crt`、秘密鍵には `.key` など用途が分かるファイル名を使ってください。Bot は証明書と鍵を生成・上書きしません。秘密鍵はリポジトリ外でサービスアカウントだけが読み取れるようにし、Unix では所有者を確認してモード `0400` などを指定します。公開証明書も Bot には読み取りのみを許可してください。発行方式は `ECDSA_P384_SHA384` のみで、未対応の方式では起動しません。
+公開証明書には `.crt`、秘密鍵には `.key` など用途が分かるファイル名を使ってください。Bot は証明書と鍵を生成・上書きしません。秘密鍵はリポジトリ外でサービスアカウントだけが読み取れるようにし、Unix では所有者を確認してモード `0400` などを指定します。公開証明書も Bot には読み取りのみを許可してください。未対応の方式や鍵の不一致は起動エラーになります。別方式への自動切替はありません。
+
+### 中間 CA の署名方式
+
+`IUB_CA_ALGORITHM` は Bot が利用者証明書と中間 CA の CRL に使う署名方式です。既定の `ECDSA_P384_SHA384` に加え、以下のいずれか 1 つを指定できます。例は `IUB_CA_ALGORITHM=ML_DSA_65` です。表の OpenSSL 名も指定できます。
+
+| 系列 | OpenSSL 名 |
+|---|---|
+| ML-DSA | `ML-DSA-44`、`ML-DSA-65`、`ML-DSA-87` |
+| SLH-DSA SHA2 | `SLH-DSA-SHA2-128s`、`SLH-DSA-SHA2-128f`、`SLH-DSA-SHA2-192s`、`SLH-DSA-SHA2-192f`、`SLH-DSA-SHA2-256s`、`SLH-DSA-SHA2-256f` |
+| SLH-DSA SHAKE | `SLH-DSA-SHAKE-128s`、`SLH-DSA-SHAKE-128f`、`SLH-DSA-SHAKE-192s`、`SLH-DSA-SHAKE-192f`、`SLH-DSA-SHAKE-256s`、`SLH-DSA-SHAKE-256f` |
+
+耐量子署名には [ML-DSA](https://docs.openssl.org/3.5/man7/EVP_SIGNATURE-ML-DSA/)・[SLH-DSA](https://docs.openssl.org/3.5/man7/EVP_SIGNATURE-SLH-DSA/) を提供する OpenSSL 3.5 以降を使います。CLI と Bot がリンクする libcrypto の両方を確認してください。証明書の利用先でも署名検証に対応する必要があります。Root の署名方式は独立です。利用者と管理者申請の CSR・保有確認は従来の P-384 のままで、チェーン全体の耐量子性は保証されません。
+
+1. 検証環境で下記を実行します。最後の行は一時ディレクトリで試験用の中間 CA 鍵を作成し、全 15 方式で発行・失効リストの署名と検証を試します。Bot 起動時に鍵を生成する処理はありません。
+2. 選択した方式の発行鍵と、それに対応する Root 直下の中間 CA 証明書を管理者が事前に用意します。Root 秘密鍵はオフラインのまま維持します。
+3. 既存環境では先に下記の DB 移行・旧 CRL 配布の計画を立てます。既存の DB と監査 DB は旧中間 CA に紐付いています。設定だけの差し替えはできません。新 CA 用 CRL の出力先も旧 CA と分けます。
+4. 設定反映後に `/ca status` で署名方式を確認します。
+
+```sh
+openssl version
+openssl list -signature-algorithms
+sh tests/offline.sh --pq
+```
 
 ### 失効リスト
 
@@ -95,6 +118,8 @@ CSR に CN が 1 件あれば採用します。未指定・空文字のときは
 ## 利用方法
 
 ### 初回登録
+
+CSR を送信すると、本人限定の返信に端末の開き方、鍵の指定方法、今回専用の署名コマンド、Discord への提出方法が順に表示されます。
 
 Discord で **`/ca issue`** を選び、自分の P-384 CSR を添付し、CN と Discord UID の記載に同意する場合は **`consent:true`** で送信します。返信のコマンドで署名し、10 分以内に `/verify` の `signature` 欄に署名だけを貼り付けると、発行と登録が完了します。返信から証明書とシリアル番号を保存してください。`days` は省略できます。既定は 365 日、上限は 365 日かつ CA 期限内です。
 

@@ -9,6 +9,7 @@ mod db;
 mod delegate;
 mod permissions;
 mod runtime;
+mod steps;
 use serenity::all::*;
 use std::sync::{Arc, Mutex};
 struct State {
@@ -69,7 +70,12 @@ async fn run() -> Result<()> {
                             _=>"コマンド処理に失敗しました。管理者にコマンド名をお知らせください。",
                         };
                         eprintln!("/{}: {reason}",ctx.command().qualified_name);
-                        let _=ctx.send(poise::CreateReply::default().ephemeral(true).content(reason)).await;
+                        let cmd=ctx.command().qualified_name.as_ref();
+                        let reply=poise::CreateReply::default().ephemeral(true);
+                        let reply=if matches!(cmd,"ca issue"|"ca renew"|"ca delegate"|"verify") && ctx.guild_id().map(|g|g.get())==Some(ctx.data().config.guild) {
+                            steps::with_guide(reply.content(format!("{reason}\n手順は添付を確認してください。初回は `/ca issue`、更新は `/ca renew` に CSR を添付してください。")))
+                        } else {reply.content(reason)};
+                        let _=ctx.send(reply).await;
                     } else {
                         eprintln!("イベント処理またはコマンド登録に失敗しました。")
                     }

@@ -5,6 +5,64 @@ use std::{collections::HashMap, env, fs, io::ErrorKind, path::PathBuf, str::From
 #[derive(Clone, Copy, serde::Serialize)]
 pub enum Algorithm {
     EcdsaP384Sha384,
+    PostQuantum(&'static str),
+}
+
+pub const PQ_NAMES: [&str; 15] = [
+    "ML-DSA-44",
+    "ML-DSA-65",
+    "ML-DSA-87",
+    "SLH-DSA-SHA2-128s",
+    "SLH-DSA-SHA2-128f",
+    "SLH-DSA-SHA2-192s",
+    "SLH-DSA-SHA2-192f",
+    "SLH-DSA-SHA2-256s",
+    "SLH-DSA-SHA2-256f",
+    "SLH-DSA-SHAKE-128s",
+    "SLH-DSA-SHAKE-128f",
+    "SLH-DSA-SHAKE-192s",
+    "SLH-DSA-SHAKE-192f",
+    "SLH-DSA-SHAKE-256s",
+    "SLH-DSA-SHAKE-256f",
+];
+
+impl FromStr for Algorithm {
+    type Err = crate::Error;
+    fn from_str(raw: &str) -> Result<Self> {
+        if raw == "ECDSA_P384_SHA384" {
+            return Ok(Self::EcdsaP384Sha384);
+        }
+        let name = raw.replace('_', "-");
+        PQ_NAMES
+            .into_iter()
+            .find(|n| n.eq_ignore_ascii_case(&name))
+            .map(Self::PostQuantum)
+            .ok_or_else(|| "IUB_CA_ALGORITHM は未対応です".into())
+    }
+}
+#[test]
+fn signature_settings() {
+    for name in PQ_NAMES {
+        assert_eq!(name.parse::<Algorithm>().unwrap().label(), name);
+        assert_eq!(
+            name.to_uppercase()
+                .replace('-', "_")
+                .parse::<Algorithm>()
+                .unwrap()
+                .label(),
+            name
+        );
+    }
+    for invalid in [
+        "",
+        "ML-DSA",
+        "ML_DSA_64",
+        "SLH-DSA-SHA2-128",
+        "ML-KEM-768",
+        "auto",
+    ] {
+        assert!(invalid.parse::<Algorithm>().is_err());
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, PartialOrd, serde::Serialize)]
@@ -163,10 +221,7 @@ impl Config {
             issuer_crl: v.required("IUB_ISSUER_CRL")?,
             crl_refresh: v.bounded("IUB_CRL_REFRESH_SECONDS", 1, 86399)?,
             delegation_dir: v.optional("IUB_DELEGATION_DIR").map(PathBuf::from),
-            algorithm: match v.required("IUB_CA_ALGORITHM")?.as_str() {
-                "ECDSA_P384_SHA384" => Algorithm::EcdsaP384Sha384,
-                _ => return Err("IUB_CA_ALGORITHM は未対応です".into()),
-            },
+            algorithm: v.required("IUB_CA_ALGORITHM")?.parse()?,
             certificate_days: v.bounded("IUB_CERTIFICATE_DAYS", 1, 365)?,
             challenge_seconds: v.bounded("IUB_CHALLENGE_SECONDS", 1, 600)?,
             csr_max_bytes: v.bounded("IUB_CSR_MAX_BYTES", 1, 16384)?,
