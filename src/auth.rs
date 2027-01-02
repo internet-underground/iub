@@ -43,18 +43,18 @@ pub fn instructions(msg: &str, seconds: u32, delegate: bool) -> Result<String> {
     } else {
         format!("{seconds}秒")
     };
+    let folder = if delegate { "delegate" } else { "user" };
     Ok(format!(
         r#"**鍵の確認（{limit}以内・1回限り）**
-Mac で鍵ファイルを使う場合
-1. 下のコマンドを丸ごとコピーして「ターミナル」に貼り付け、Enter。
-2. CSR を作ったときの**自分の秘密鍵ファイル**を選択。署名だけがコピーされます。
+Windows は MSYS2 MSYS、Linux・macOS はターミナルで実行します。導入と鍵作成は `/guide` を参照してください。
+CSR と同じ鍵を使ってください。保存先を変えた場合は下のパスを修正します。
 ```sh
-( set -o pipefail; k=$(osascript -e 'POSIX path of (choose file with prompt "CSR に対応する利用者用の秘密鍵を選択")') && s=$(printf %s '{msg}' | openssl dgst -sha384 -sign "$k" | xxd -p -c 256) && test -n "$s" && printf %s "$s" | pbcopy && echo '署名をコピーしました' )
+( set -o pipefail; k="$HOME/.iub/{folder}/user.key"; s=$(printf %s '{msg}' | openssl dgst -sha384 -sign "$k" | od -An -v -tx1 | tr -d '[:space:]') && test -n "$s" && printf '%s\n' "$s" )
 ```
-3. 「署名をコピーしました」と出たら Discord で `{command}` の **signature** 欄に ⌘V で貼り付けて送信。他の欄は空で OK です。
-秘密鍵・PIN は送信禁止です。Bot の issuer.key は使わないでください。
+端末でパスフレーズを入力し、出力された英数字1行だけを `{command}` の **signature** 欄に貼って送信します。他の欄は空で OK です。
+秘密鍵・PIN・パスフレーズは送信禁止です。
 
-別の端末やハードウェア鍵では、次の1行を改行なしで SHA-384 署名し、DER 署名を16進数で提出します。
+ハードウェア鍵用の署名対象（改行なし、SHA-384、DER 署名を16進数で提出）
 ```
 {msg}
 ```"#
@@ -75,35 +75,59 @@ pub(crate) fn valid(key: &PKey<Public>, message: &str, sig: &str) -> Result<bool
     v.update(message.as_bytes())?;
     Ok(v.verify(&bytes)?)
 }
-impl Auth<'_> {
-    fn message(&self, serial: &str, spki: &[u8], expires: i64, nonce: &str) -> String {
+pub(crate) struct Proof {
+    cn: String,
+    purpose: String,
+    serial: Option<String>,
+    spki: Vec<u8>,
+    days: u32,
+    nonce: String,
+    expires: i64,
+}
+impl Proof {
+    fn message(&self, guild: u64, id: &str) -> String {
         format!(
-            "IUB:v3:{}:{}:reauth:{}:{}:0:{}:{}:{}",
-            self.config.guild,
-            self.id,
-            serial,
-            hex(&openssl::sha::sha256(spki)),
-            expires,
-            nonce,
-            hex(&openssl::sha::sha256(b""))
+            "IUB:v3:{guild}:{id}:{}:{}:{}:{}:{}:{}:{}",
+            self.purpose,
+            self.serial.as_deref().unwrap_or("-"),
+            hex(&openssl::sha::sha256(&self.spki)),
+            self.days,
+            self.expires,
+            self.nonce,
+            hex(&openssl::sha::sha256(self.cn.as_bytes()))
         )
     }
-    fn begin(&self, serial: &str, key: &PKey<Public>) -> Result<Outcome> {
+}
+impl Auth<'_> {
+    fn begin(
+        &self,
+        purpose: &str,
+        serial: Option<&str>,
+        key: &PKey<Public>,
+        days: u32,
+        cn: &str,
+    ) -> Result<Outcome> {
         let mut nonce = [0; 32];
         openssl::rand::rand_bytes(&mut nonce)?;
-        let spki = key.public_key_to_der()?;
-        let nonce = hex(&nonce);
-        let expires = self.db.query_row(
-            "SELECT unixepoch()+?",
-            [self.config.challenge_seconds],
-            |r| r.get(0),
-        )?;
+        let p = Proof {
+            cn: cn.to_string(),
+            purpose: purpose.into(),
+            serial: serial.map(str::to_owned),
+            spki: key.public_key_to_der()?,
+            days,
+            nonce: hex(&nonce),
+            expires: self.db.query_row(
+                "SELECT unixepoch()+?",
+                [self.config.challenge_seconds],
+                |r| r.get(0),
+            )?,
+        };
         self.db.execute(
             "INSERT OR REPLACE INTO proofs(uid,serial,purpose,spki,days,nonce,expires,cn)
-             VALUES(?,?,'reauth',?,0,?,?,'')",
-            params![self.id, serial, spki, nonce, expires],
+ VALUES(?,?,?,?,?,?,?,?)",
+            params![self.id, serial, purpose, p.spki, days, p.nonce, p.expires, cn],
         )?;
-        let msg = self.message(serial, &spki, expires, &nonce);
+        let msg = p.message(self.config.guild, self.id);
         Ok(Outcome::Text(instructions(
             &msg,
             self.config.challenge_seconds,
@@ -122,9 +146,33 @@ impl Auth<'_> {
             if !db::authenticated(self.db, self.ca, self.id) {
                 return Err("authentication".into());
             }
-            db::active(self.db, self.ca, self.id, s)?;
+
+            let cert = db::active(self.db, self.ca, self.id, s)?;
+            if cert.public_key()?.public_eq(&key) && self.registered_key(&key)? {
+                return self.issue(&key, old, days, &cn);
+            }
         }
-        self.issue(&key, old, days, &cn)
+        if !db::available(self.db, &key, self.id, old)? {
+            db::audit(self.db, self.id, "duplicate_key", "csr")?;
+            return Ok(Outcome::Text(DUPLICATE.into()));
+        }
+        self.begin(
+            if old.is_some() { "renew" } else { "issue" },
+            old,
+            &key,
+            days,
+            &cn,
+        )
+    }
+    fn registered_key(&self, key: &PKey<Public>) -> Result<bool> {
+        let s: String = self.db.query_row(
+            "SELECT serial FROM registrations WHERE uid=?",
+            [self.id],
+            |r| r.get(0),
+        )?;
+        Ok(db::active(self.db, self.ca, self.id, &s)?
+            .public_key()?
+            .public_eq(key))
     }
     fn register(&self, s: &str) -> Result<()> {
         self.db.execute(
@@ -152,7 +200,7 @@ impl Auth<'_> {
             }
         }
         self.register(&serial)?;
-        db::audit(self.db, self.id, "auth_ok", "csr_signature")?;
+
         db::audit(
             self.db,
             self.id,
@@ -164,7 +212,7 @@ impl Auth<'_> {
     fn failed(&self) -> Result<Outcome> {
         db::audit(self.db, self.id, "auth_failed", "proof")?;
         Ok(Outcome::Text(
-            "署名が一致しないか期限切れです。/verify で再認証をやり直してください。".into(),
+            "署名が一致しないか期限切れです。申請または再認証をやり直してください。".into(),
         ))
     }
     pub fn verify(&self, serial: Option<&str>, signature: Option<&str>) -> Result<Outcome> {
@@ -186,44 +234,78 @@ impl Auth<'_> {
             let Ok(cert) = db::active(self.db, self.ca, self.id, s) else {
                 return self.failed();
             };
-            return self.begin(s, &cert.public_key()?);
+            return self.begin("reauth", Some(s), &cert.public_key()?, 0, "");
         };
         let proof = self
             .db
             .query_row(
-                "DELETE FROM proofs WHERE uid=? AND purpose='reauth'
-             RETURNING serial,spki,nonce,expires,expires>unixepoch()",
+                "DELETE FROM proofs WHERE uid=?
+ RETURNING purpose,serial,spki,days,nonce,expires,expires>unixepoch(),cn",
                 [self.id],
                 |r| {
                     Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Vec<u8>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, bool>(4)?,
+                        Proof {
+                            cn: r.get(7)?,
+                            purpose: r.get(0)?,
+                            serial: r.get(1)?,
+                            spki: r.get(2)?,
+                            days: r.get(3)?,
+                            nonce: r.get(4)?,
+                            expires: r.get(5)?,
+                        },
+                        r.get::<_, bool>(6)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((s, spki, nonce, expires, true)) = proof else {
+        let Some((p, true)) = proof else {
             return self.failed();
         };
-        let Ok(cert) = db::active(self.db, self.ca, self.id, &s) else {
-            return self.failed();
-        };
-        let key = cert.public_key()?;
-        if serial.is_some_and(|n| n != s)
-            || key.public_key_to_der()? != spki
-            || !valid(&key, &self.message(&s, &spki, expires, &nonce), sig).unwrap_or(false)
+        let key = PKey::public_key_from_der(&p.spki)?;
+        if (serial.is_some() && serial != p.serial.as_deref())
+            || !valid(&key, &p.message(self.config.guild, self.id), sig).unwrap_or(false)
         {
             return self.failed();
         }
-        self.register(&s)?;
-        db::audit(self.db, self.id, "auth_ok", "reauth")?;
-        Ok(Outcome::Text("再認証しました。".into()))
+        // Preserve consumption if signing or a subsequent database write fails.
+        self.db.execute_batch("SAVEPOINT finish_proof")?;
+        match self.finish(&p, &key) {
+            Ok(outcome) => {
+                self.db.execute_batch("RELEASE finish_proof")?;
+                Ok(outcome)
+            }
+            Err(_) => {
+                self.db
+                    .execute_batch("ROLLBACK TO finish_proof; RELEASE finish_proof")?;
+                self.failed()
+            }
+        }
+    }
+    fn finish(&self, p: &Proof, key: &PKey<Public>) -> Result<Outcome> {
+        let result = match (p.purpose.as_str(), p.serial.as_deref()) {
+            ("issue", None) => self.issue(key, None, p.days, &p.cn)?,
+            ("renew", Some(s))
+                if db::authenticated(self.db, self.ca, self.id)
+                    && db::active(self.db, self.ca, self.id, s).is_ok() =>
+            {
+                self.issue(key, Some(s), p.days, &p.cn)?
+            }
+            ("reauth", Some(s))
+                if db::active(self.db, self.ca, self.id, s)
+                    .and_then(|cert| Ok(cert.public_key()?.public_eq(key)))
+                    .unwrap_or(false) =>
+            {
+                self.register(s)?;
+                Outcome::Text("再認証しました。".into())
+            }
+            _ => return self.failed(),
+        };
+        if p.purpose == "reauth" || matches!(result, Outcome::Issued(..)) {
+            db::audit(self.db, self.id, "auth_ok", &p.purpose)?;
+        }
+        Ok(result)
     }
 }
-
 #[test]
 fn challenge_commands_are_scoped() {
     assert!(instructions("IUB:42:sig", 600, false)
@@ -233,4 +315,14 @@ fn challenge_commands_are_scoped() {
         .unwrap()
         .contains("`/ca delegate`"));
     assert!(instructions("IUB:bad'input", 600, false).is_err());
+}
+
+#[test]
+fn portable_signing_instructions() {
+    for (delegate, folder) in [(true, "delegate"), (false, "user")] {
+        let text = instructions(&"a".repeat(400), 600, delegate).unwrap();
+        assert!(text.encode_utf16().count() <= 2000);
+        assert!(text.contains(&format!("$HOME/.iub/{folder}/user.key")));
+        assert!(text.contains("od -An -v -tx1"));
+    }
 }

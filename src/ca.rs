@@ -450,8 +450,18 @@ mod tests {
                 .join(""))
         };
         let submit = |sig: &str| auth.verify(None, Some(sig));
-        let Outcome::Issued(first, pem) = auth.enroll(REQUEST, None, 365)? else {
-            panic!("CSR-only issue")
+        let sig = sign(auth.enroll(REQUEST, None, 365)?)?;
+        assert!(!db::authenticated(&db, &ca, "42"));
+        submit("invalid")?;
+        assert!(matches!(submit(&sig)?, Outcome::Text(_)));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM certificates", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        let sig = sign(auth.enroll(REQUEST, None, 365)?)?;
+        let Outcome::Issued(first, pem) = submit(&sig)? else {
+            panic!("signed issue")
         };
         assert_eq!(
             db.query_row("SELECT count(*) FROM proofs", [], |r| r.get::<_, i64>(0))?,
@@ -527,8 +537,10 @@ mod tests {
         db.execute("INSERT INTO registrations VALUES('42',?)", [&old])?;
         db::record_key(&db, &other, "42", &old, None)?;
         db.execute_batch("SAVEPOINT rotation;")?;
-        let Outcome::Issued(s, pem) = auth.enroll(REQUEST, Some(&old), 365)? else {
-            panic!("CSR-only rotation")
+        let sig = sign(auth.enroll(REQUEST, Some(&old), 365)?)?;
+        assert!(db::active(&db, &ca, "42", &old).is_ok());
+        let Outcome::Issued(s, pem) = submit(&sig)? else {
+            panic!("signed rotation")
         };
         let cert = X509::from_pem(&pem)?;
         assert!(db::active(&db, &ca, "42", &old).is_err());

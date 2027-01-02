@@ -4,7 +4,7 @@ use rusqlite::{params, Connection};
 use serenity::all::{Attachment, CreateAttachment, User};
 type Context<'a> = poise::Context<'a, Data, Error>;
 pub fn all() -> Vec<poise::Command<Data, Error>> {
-    vec![verify(), info(), ca()]
+    vec![verify(), info(), ca(), guide()]
 }
 struct Actor {
     id: String,
@@ -18,6 +18,15 @@ fn message(body: impl Into<String>) -> CreateReply {
 }
 fn file(body: impl Into<String>, name: &str, bytes: Vec<u8>) -> CreateReply {
     message(body).attachment(CreateAttachment::bytes(bytes, name))
+}
+/// OpenSSL の導入、鍵生成、CSR 作成、署名の手順を表示します。登録前でも利用できます。
+#[poise::command(slash_command, guild_only)]
+async fn guide(ctx: Context<'_>) -> Result<()> {
+    if ctx.guild_id().map(|g| g.get()) != Some(ctx.data().config.guild) {
+        return Err("guild".into());
+    }
+    ctx.send(file("添付の手順書を開いて、お使いの OS の欄から始めてください。Windows は MSYS2 MSYS、Linux・macOS はターミナルを使います。\n申請は /ca issue に request.csr だけを添付します。user.key は端末から出さないでください。","IUB-guide.txt",include_bytes!("../USER_GUIDE.md").to_vec())).await?;
+    Ok(())
 }
 async fn execute(
     ctx: Context<'_>,
@@ -82,7 +91,7 @@ async fn execute(
         {
             tx.commit()?;
             return Ok(message(
-                "初回登録は /ca issue、有効な証明書での再認証は /verify を使用してください。",
+                "鍵の準備は /guide、初回登録は /ca issue、有効な証明書での再認証は /verify を使用してください。",
             ));
         }
         let response = op(&tx, &state, &actor)?;
@@ -112,7 +121,7 @@ fn response(out: auth::Outcome) -> CreateReply {
         ),
     }
 }
-/// 再認証専用です。通常の発行・更新では不要です。
+/// 発行・鍵変更の署名を提出するか、再認証します。
 #[poise::command(slash_command)]
 async fn verify(
     ctx: Context<'_>,
@@ -222,7 +231,7 @@ async fn enroll(
     })
     .await
 }
-/// P-384 CSR で発行と登録を完了します。秘密鍵は送信禁止です。
+/// P-384 CSR で申請し、/verify で署名を提出します。秘密鍵は送信禁止です。
 #[poise::command(slash_command)]
 async fn issue(
     ctx: Context<'_>,
@@ -492,7 +501,7 @@ fn command_tree() {
     poise::framework::set_qualified_names(&mut commands);
     assert_eq!(
         poise::builtins::create_application_commands(&commands).len(),
-        3
+        4
     );
     assert_eq!(commands[0].qualified_name, "verify");
     let names = commands[2]
