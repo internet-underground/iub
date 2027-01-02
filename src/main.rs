@@ -173,6 +173,37 @@ async fn run() -> Result<()> {
     let result = client.start().await;
     worker.abort();
     refresh.abort();
-    result.map_err(|_| "Discord Gateway 接続失敗。Intent とプロキシ設定を確認してください")?;
+    result.map_err(gateway_failure)?;
     Ok(())
+}
+
+fn gateway_failure(error: serenity::Error) -> &'static str {
+    use serenity::gateway::GatewayError;
+    use serenity::Error::{Client, Gateway};
+    match error {
+        Gateway(GatewayError::DisallowedGatewayIntents) =>
+            "Discord Gateway 4014。Developer Portal の Bot → Privileged Gateway Intents で Server Members Intent を有効にして保存し、再起動してください。",
+        Gateway(GatewayError::InvalidGatewayIntents) =>
+            "Discord Gateway 4013。要求した Intent の値が不正です。GatewayIntents の指定を確認してください。",
+        Gateway(GatewayError::InvalidAuthentication) =>
+            "Discord Gateway 4004。Bot の認証に失敗しました。DISCORD_TOKEN を確認してください。",
+        Gateway(GatewayError::Proxy(_)) =>
+            "Gateway プロキシ接続失敗。IUB_GATEWAY_PROXY とプロキシの稼働状態を確認してください。",
+        Client(serenity::client::ClientError::ShardBootFailure) =>
+            "Discord Gateway のシャードを起動できませんでした。",
+        _ => "Discord Gateway 接続失敗。ネットワークと Discord の稼働状況を確認してください。",
+    }
+}
+
+#[test]
+fn gateway_errors_are_distinct_and_redacted() {
+    use serenity::gateway::GatewayError::*;
+    for (error, code) in [
+        (DisallowedGatewayIntents, "4014"),
+        (InvalidGatewayIntents, "4013"),
+        (InvalidAuthentication, "4004"),
+    ] {
+        assert!(gateway_failure(error.into()).contains(code));
+    }
+    assert!(!gateway_failure(Proxy("sensitive".into()).into()).contains("sensitive"));
 }
