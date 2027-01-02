@@ -11,7 +11,7 @@ Bot は申請と状態を管理します。中間 CA の署名と Root CRL の�
 
 ## 申請者の操作
 
-1. 認証済みの Server Owner、または設定済み Administrator ロールと Discord Administrator 権限の両方を持つメンバーが、`/ca delegate csr:申請ファイル consent:true` を実行します。鍵は P-384 で、秘密鍵を端末から送信しません。
+1. 認証済みの Server Owner、またはDiscord Administrator 権限を持つメンバー（管理者ロール ID を設定した場合はそのロールも必要）が、`/ca delegate csr:申請ファイル consent:true` を実行します。鍵は P-384 で、秘密鍵を端末から送信しません。
 2. `IUB:delegate:` から始まる行を改行なしで端末で署名します。設定時間内（既定 10 分）に `/ca delegate signature:DER署名の16進表記` を実行します。通常認証と独立した一回限りの検証です。
 3. `/ca delegate request:申請番号` で自分の状態を確認し、発行後の証明書を取得します。引数を省略すると最新の申請を表示します。通常の `/ca revoke` は管理者 CA を失効しません。
 

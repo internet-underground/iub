@@ -17,9 +17,9 @@ pub enum Level {
 #[derive(serde::Serialize)]
 pub struct Config {
     pub guild: u64,
-    pub owner: u64,
-    pub moderator: u64,
-    pub administrator: u64,
+    pub owner: Option<u64>,
+    pub moderator: Option<u64>,
+    pub administrator: Option<u64>,
     pub database: String,
     pub audit_log: String,
     pub root: String,
@@ -81,6 +81,9 @@ impl Values {
     fn required(&self, key: &str) -> Result<String> {
         self.optional(key)
             .ok_or_else(|| format!("{key} が未設定です").into())
+    }
+    fn optional_id(&self, key: &str) -> Result<Option<u64>> {
+        self.optional(key).map(|_| self.get(key)).transpose()
     }
     fn get<T: FromStr>(&self, key: &str) -> Result<T> {
         self.required(key)?
@@ -148,9 +151,9 @@ impl Config {
     fn from_values(v: &Values) -> Result<Self> {
         let c = Self {
             guild: v.get("DISCORD_GUILD_ID")?,
-            owner: v.get("DISCORD_OWNER_ID")?,
-            administrator: v.get("DISCORD_ADMINISTRATOR_ROLE_ID")?,
-            moderator: v.get("DISCORD_MODERATOR_ROLE_ID")?,
+            owner: v.optional_id("DISCORD_OWNER_ID")?,
+            administrator: v.optional_id("DISCORD_ADMINISTRATOR_ROLE_ID")?,
+            moderator: v.optional_id("DISCORD_MODERATOR_ROLE_ID")?,
             database: v.required("IUB_DATABASE")?,
             audit_log: v.required("IUB_AUDIT_LOG")?,
             root: v.required("IUB_ROOT_CA_CERT")?,
@@ -177,7 +180,10 @@ impl Config {
                 _ => return Err("IUB_LOG_LEVEL は error / warn / info のいずれかです".into()),
             },
         };
-        let ids = [c.guild, c.owner, c.administrator, c.moderator];
+        let ids = [Some(c.guild), c.owner, c.administrator, c.moderator]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         if ids
             .iter()
             .enumerate()
@@ -222,4 +228,16 @@ fn invalid_settings() {
     }
     assert!(Startup::from_values(test_values()).is_err());
     assert!(parse_file("A=1\nA=2").is_err());
+}
+
+#[test]
+fn only_guild_id_required() {
+    let mut v = test_values();
+    v.0.remove("DISCORD_OWNER_ID");
+    v.0.insert("DISCORD_ADMINISTRATOR_ROLE_ID".into(), String::new());
+    v.0.remove("DISCORD_MODERATOR_ROLE_ID");
+    let c = Config::from_values(&v).unwrap();
+    assert_eq!((c.owner, c.administrator, c.moderator), (None, None, None));
+    v.0.remove("DISCORD_GUILD_ID");
+    assert!(Config::from_values(&v).is_err());
 }

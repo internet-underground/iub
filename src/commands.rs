@@ -32,7 +32,11 @@ async fn execute(
     let member = ctx.author_member().await.ok_or("member")?;
     let command = ctx.command().qualified_name.to_string();
     let joined = member.joined_at.ok_or("membership")?.to_string();
-    let mut role = permissions::role(&state.config, &member.roles);
+    let mut role = permissions::role(
+        &state.config,
+        &member.roles,
+        member.permissions.is_some_and(|p| p.administrator()),
+    );
     let mut admin = false;
     if (state.config.admin_revoke && command == "ca revoke") || command == "ca delegate" {
         let current = ctx.http().get_member(guild, ctx.author().id).await?;
@@ -40,9 +44,9 @@ async fn execute(
         if current.joined_at != member.joined_at {
             return Err("membership".into());
         }
-        role = permissions::role(&state.config, &current.roles);
         let owner = server.owner_id == ctx.author().id;
         let granted = server.member_permissions(&current).administrator();
+        role = permissions::role(&state.config, &current.roles, granted);
         admin = if command == "ca delegate" {
             permissions::administrator(role, owner, granted)
         } else {

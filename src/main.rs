@@ -39,7 +39,7 @@ async fn run() -> Result<()> {
     let db =
         Mutex::new(db::open(&config, &ca, &raw).map_err(|e| format!("SQLite 初期化失敗。{e}"))?);
     let discord = Http::new(&token);
-    runtime::discord(&discord, &config).await?;
+    let guild_owner = runtime::discord(&discord, &config).await?;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
@@ -95,7 +95,23 @@ async fn run() -> Result<()> {
                         FullEvent::GuildMemberUpdate { event, .. }
                             if event.guild_id.get() == data.config.guild =>
                         {
-                            let level = permissions::role(&data.config, &event.roles);
+                            // A cache miss is not evidence of role loss. The delegation
+                            // monitor independently checks the current roles via REST.
+                            let Some(granted) = fw
+                                .serenity_context
+                                .cache
+                                .guild(event.guild_id)
+                                .and_then(|guild| {
+                                    let mut admin = false;
+                                    for id in &event.roles {
+                                        admin |= guild.roles.get(id)?.permissions.administrator();
+                                    }
+                                    Some(admin)
+                                })
+                            else {
+                                return Ok(());
+                            };
+                            let level = permissions::role(&data.config, &event.roles, granted);
                             let mut db = data.db.lock().map_err(|_| "db")?;
                             let tx = db.transaction()?;
                             db::track(&tx, &event.user.id.to_string(), level)?;
@@ -132,7 +148,7 @@ async fn run() -> Result<()> {
         .setup(move |ctx, _, fw| {
             Box::pin(async move {
                 if data.config.delegation_dir.is_some() {
-                    let owner = data.config.owner.to_string();
+                    let owner = guild_owner.to_string();
                     let db = data.db.lock().map_err(|_| "db")?;
                     db.execute("INSERT OR REPLACE INTO settings VALUES('owner',?)", [owner])?;
                 }

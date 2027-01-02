@@ -1,9 +1,15 @@
 use crate::Config;
 use serenity::all::RoleId;
-pub fn role(c: &Config, roles: &[RoleId]) -> &'static str {
-    if roles.contains(&RoleId::new(c.administrator)) {
+pub fn role(c: &Config, roles: &[RoleId], granted: bool) -> &'static str {
+    if granted
+        && c.administrator
+            .is_none_or(|id| roles.contains(&RoleId::new(id)))
+    {
         "administrator"
-    } else if roles.contains(&RoleId::new(c.moderator)) {
+    } else if c
+        .moderator
+        .is_some_and(|id| roles.contains(&RoleId::new(id)))
+    {
         "moderator"
     } else {
         "member"
@@ -22,9 +28,9 @@ mod tests {
     #[test]
     fn privilege_boundaries() {
         let mut c = Config::fixture();
-        let admin = RoleId::new(c.administrator);
-        let moderator = RoleId::new(c.moderator);
-        assert_eq!(role(&c, &[moderator, admin]), "administrator");
+        let admin = RoleId::new(c.administrator.unwrap());
+        let moderator = RoleId::new(c.moderator.unwrap());
+        assert_eq!(role(&c, &[moderator, admin], true), "administrator");
         assert!(!can_revoke(&c, "administrator", true, true));
         assert!(administrator("administrator", false, true));
         assert!(administrator("member", true, false));
@@ -32,8 +38,13 @@ mod tests {
         assert!(!administrator("administrator", false, false));
         c.admin_revoke = true;
         assert!(!can_revoke(&c, "administrator", false, false));
-        assert!(!can_revoke(&c, role(&c, &[moderator]), false, true));
-        assert!(can_revoke(&c, role(&c, &[admin]), false, true));
+        assert!(!can_revoke(&c, role(&c, &[moderator], true), false, true));
+        assert!(can_revoke(&c, role(&c, &[admin], true), false, true));
         assert!(can_revoke(&c, "member", true, false));
+        c.administrator = None;
+        c.moderator = None;
+        assert_eq!(role(&c, &[], false), "member");
+        assert_eq!(role(&c, &[moderator], true), "administrator");
+        assert!(!can_revoke(&c, role(&c, &[admin], false), false, false));
     }
 }

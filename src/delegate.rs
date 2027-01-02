@@ -194,10 +194,11 @@ async fn current(http: &Http, c: &Config, uid: &str) -> Result<bool> {
         Err(e) => return Err(e.into()),
     };
     let server = http.get_guild(guild).await?;
+    let granted = server.member_permissions(&member).administrator();
     Ok(permissions::administrator(
-        permissions::role(c, &member.roles),
+        permissions::role(c, &member.roles, granted),
         server.owner_id == user,
-        server.member_permissions(&member).administrator(),
+        granted,
     ))
 }
 async fn sync(data: &Data, http: &Http, dir: &Path) -> Result<()> {

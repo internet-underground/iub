@@ -79,24 +79,27 @@ pub fn prepare(c: &Config) -> Result<()> {
     Ok(())
 }
 fn guild_config(c: &Config, guild: u64, owner: u64, roles: &HashMap<RoleId, Role>) -> Result<()> {
-    if guild != c.guild || owner != c.owner {
+    if guild != c.guild || c.owner.is_some_and(|expected| owner != expected) {
         return Err("対象 Guild または DISCORD_OWNER_ID が Discord と一致しません".into());
     }
-    let admin = roles
-        .get(&RoleId::new(c.administrator))
-        .ok_or("Administrator ロールが対象 Guild にありません")?;
-    let moderator = roles
-        .get(&RoleId::new(c.moderator))
-        .ok_or("Moderator ロールが対象 Guild にありません")?;
-    if admin.managed || moderator.managed {
-        return Err("連携サービス管理ロールは指定できません".into());
-    }
-    if !admin.permissions.administrator() {
-        return Err("指定した Administrator ロールに Administrator 権限がありません".into());
+    for (id, label) in [
+        (c.administrator, "Administrator"),
+        (c.moderator, "Moderator"),
+    ] {
+        let Some(id) = id else { continue };
+        let role = roles
+            .get(&RoleId::new(id))
+            .ok_or_else(|| format!("{label} ロールが対象 Guild にありません"))?;
+        if role.managed {
+            return Err("連携サービス管理ロールは指定できません".into());
+        }
+        if Some(id) == c.administrator && !role.permissions.administrator() {
+            return Err("指定した Administrator ロールに Administrator 権限がありません".into());
+        }
     }
     Ok(())
 }
-pub async fn discord(http: &Http, c: &Config) -> Result<()> {
+pub async fn discord(http: &Http, c: &Config) -> Result<u64> {
     let user = http
         .get_current_user()
         .await
@@ -107,7 +110,8 @@ pub async fn discord(http: &Http, c: &Config) -> Result<()> {
     let guild=http.get_guild(GuildId::new(c.guild)).await.map_err(|_|{
         "対象 Guild を取得できません。DISCORD_GUILD_ID、Bot の参加状況と REST 接続を確認してください"
     })?;
-    guild_config(c, guild.id.get(), guild.owner_id.get(), &guild.roles)
+    guild_config(c, guild.id.get(), guild.owner_id.get(), &guild.roles)?;
+    Ok(guild.owner_id.get())
 }
 pub fn make_crl(db: &Connection, ca: &Ca, actor: &str) -> Result<Vec<u8>> {
     db::audit(db, actor, "crl", "issuer")?;
@@ -179,22 +183,28 @@ pub async fn refresh(data: Data) {
 #[test]
 fn guild_and_roles() {
     use serenity::all::Permissions;
-    let c = Config::fixture();
+    let mut c = Config::fixture();
     let mut roles = HashMap::new();
     let mut admin = Role::default();
-    admin.id = RoleId::new(c.administrator);
+    admin.id = RoleId::new(c.administrator.unwrap());
     admin.permissions = Permissions::ADMINISTRATOR;
     roles.insert(admin.id, admin);
-    assert!(guild_config(&c, c.guild, c.owner, &roles).is_err());
+    assert!(guild_config(&c, c.guild, c.owner.unwrap(), &roles).is_err());
     let mut moderator = Role::default();
-    moderator.id = RoleId::new(c.moderator);
+    moderator.id = RoleId::new(c.moderator.unwrap());
     roles.insert(moderator.id, moderator);
-    assert!(guild_config(&c, c.guild, c.owner, &roles).is_ok());
+    assert!(guild_config(&c, c.guild, c.owner.unwrap(), &roles).is_ok());
     assert!(guild_config(&c, c.guild, 999, &roles).is_err());
-    assert!(guild_config(&c, 999, c.owner, &roles).is_err());
+    assert!(guild_config(&c, 999, c.owner.unwrap(), &roles).is_err());
     roles
-        .get_mut(&RoleId::new(c.administrator))
+        .get_mut(&RoleId::new(c.administrator.unwrap()))
         .unwrap()
         .permissions = Permissions::empty();
-    assert!(guild_config(&c, c.guild, c.owner, &roles).is_err());
+    assert!(guild_config(&c, c.guild, c.owner.unwrap(), &roles).is_err());
+
+    c.administrator = None;
+    c.moderator = None;
+    c.owner = None;
+    assert!(guild_config(&c, c.guild, 999, &HashMap::new()).is_ok());
+    assert!(guild_config(&c, 999, 999, &HashMap::new()).is_err());
 }

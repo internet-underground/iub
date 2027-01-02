@@ -19,7 +19,7 @@ cargo build --locked --release --bin iub
 
 ## 環境変数と旧設定からの移行
 
-[.env.example](.env.example) に全項目と設定例があります。実行ディレクトリで初回だけ次の操作を行い、空欄の ID と実際のパスを設定してください。
+[.env.example](.env.example) に全項目と設定例があります。実行ディレクトリで初回だけ次の操作を行い、Guild ID と実際のパスを設定してください。
 
 ```sh
 umask 077
@@ -36,7 +36,10 @@ chmod 600 .env
 ## Discord の設定
 
 1. Discord Developer Portal でアプリケーションと Bot を用意し、Server Members Intent を有効にします。対象 Guild に `bot` と `applications.commands` のスコープで導入します。
-2. Discord の開発者モードで Guild、所有者、Administrator、Moderator の ID をコピーし、対応する `DISCORD_*` 項目に設定します。Owner は実際の Guild 所有者です。両ロールは対象 Guild の通常ロールを指定し、Administrator ロールには Discord の Administrator 権限が必要です。Bot 自身にこのロールを付与する必要はありません。
+2. Discord の開発者モードで対象サーバーの ID をコピーして `DISCORD_GUILD_ID` に設定します。ほかの ID は空欄または省略できます。
+   - 所有者は自動取得します。`DISCORD_OWNER_ID` を指定すると、起動時に実際の所有者との一致を確認します。
+   - 管理者は Discord の Administrator 権限で判定します。`DISCORD_ADMINISTRATOR_ROLE_ID` を指定した場合、所有者以外はそのロールも必要です。
+   - `DISCORD_MODERATOR_ROLE_ID` を省略すると Moderator を区別しません。指定するロールは対象 Guild の通常ロールを使ってください。
 3. `DISCORD_TOKEN` には `Bot ` 接頭辞を付けずに指定します。起動時に REST で Bot、Guild、Owner、ロールを確認します。接続後、このアプリの対象 Guild 内のコマンド一覧を登録し直します。
 4. Gateway プロキシが必要なら `IUB_GATEWAY_PROXY` に `socks5h://127.0.0.1:1080` などを指定します。`socks5h` はプロキシ側、`socks5` はローカル側で名前解決します。Discord REST と添付取得にはこの Gateway 設定は適用されません。
 
