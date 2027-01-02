@@ -51,6 +51,7 @@ pub fn open(c: &Config, ca: &Ca, raw: &[u8]) -> Result<Connection> {
     }
     tx.execute_batch("INSERT OR IGNORE INTO history.records SELECT * FROM main.audit;")?;
     migrate_auth(&tx)?;
+    migrate_keys(&tx, ca)?;
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('proofs') WHERE name='cn')",
         [],
@@ -72,6 +73,93 @@ pub fn open(c: &Config, ca: &Ca, raw: &[u8]) -> Result<Connection> {
     }
     tx.commit()?;
     Ok(db)
+}
+// Normalize curve points so compressed and uncompressed encodings compare equal.
+pub fn fingerprint(key: &openssl::pkey::PKeyRef<openssl::pkey::Public>) -> Result<[u8; 32]> {
+    let ec = key.ec_key()?;
+    let mut ctx = openssl::bn::BigNumContext::new()?;
+    let point = ec.public_key().to_bytes(
+        ec.group(),
+        openssl::ec::PointConversionForm::UNCOMPRESSED,
+        &mut ctx,
+    )?;
+    Ok(openssl::sha::sha256(&point))
+}
+fn migrate_keys(db: &Connection, ca: &Ca) -> Result<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE key='key_history_v1')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    // Retire old issuance challenges without interrupting reauthentication.
+    db.execute("DELETE FROM proofs WHERE purpose!='reauth'", [])?;
+    for cert in [&ca.root, &ca.issuer] {
+        let key = cert.public_key()?;
+        if key.id() == openssl::pkey::Id::EC {
+            reserve(db, &key)?;
+        }
+    }
+    let mut requests = db.prepare("SELECT request FROM delegates")?;
+    for data in requests.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+        let key = openssl::x509::X509Req::from_der(&data?)?.public_key()?;
+        reserve(db, &key)?;
+    }
+    let mut certs = db.prepare("SELECT uid,serial,spki FROM certificates ORDER BY rowid")?;
+    let mut rows = certs.query([])?;
+    while let Some(row) = rows.next()? {
+        let key = openssl::pkey::PKey::public_key_from_der(row.get_ref(2)?.as_blob()?)?;
+        // Legacy keys shared by multiple owners stay blocked.
+        db.execute(
+            "INSERT INTO key_history VALUES(?,?,?)
+ ON CONFLICT(fingerprint) DO UPDATE SET
+ uid=CASE WHEN uid=excluded.uid THEN uid END,
+ serial=CASE WHEN uid=excluded.uid THEN excluded.serial END",
+            params![
+                fingerprint(&key)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?
+            ],
+        )?;
+    }
+    db.execute("INSERT INTO settings VALUES('key_history_v1','1')", [])?;
+    Ok(())
+}
+type PublicKey = openssl::pkey::PKeyRef<openssl::pkey::Public>;
+pub fn reserve(db: &Connection, key: &PublicKey) -> Result<bool> {
+    Ok(db.execute(
+        "INSERT INTO key_history(fingerprint) VALUES(?) ON CONFLICT DO NOTHING",
+        [fingerprint(key)?],
+    )? == 1)
+}
+pub fn available(db: &Connection, key: &PublicKey, id: &str, old: Option<&str>) -> Result<bool> {
+    let row = db
+        .query_row(
+            "SELECT coalesce(uid=? AND serial=?,0) FROM key_history WHERE fingerprint=?",
+            params![id, old, fingerprint(key)?],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?;
+    Ok(row.unwrap_or(true))
+}
+pub fn record_key(
+    db: &Connection,
+    key: &PublicKey,
+    uid: &str,
+    serial: &str,
+    old: Option<&str>,
+) -> Result<()> {
+    if db.execute(
+        "INSERT INTO key_history VALUES(?,?,?)
+ ON CONFLICT(fingerprint) DO UPDATE SET serial=excluded.serial
+ WHERE uid=excluded.uid AND serial=?",
+        params![fingerprint(key)?, uid, serial, old],
+    )? != 1
+    {
+        return Err("duplicate key".into());
+    }
+    Ok(())
 }
 fn migrate_auth(tx: &Connection) -> Result<()> {
     if tx.table_exists(None, "sessions")? {

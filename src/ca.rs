@@ -61,25 +61,29 @@ pub(crate) fn csr(data: &[u8], fallback: &str) -> Result<Request> {
     if data.len() > 16384 {
         return Err("size".into());
     }
-    let req = if data.starts_with(b"-----BEGIN CERTIFICATE REQUEST-----") {
-        if !data
-            .trim_ascii_end()
-            .ends_with(b"-----END CERTIFICATE REQUEST-----")
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+    let pem = data.trim_ascii();
+    let req = if pem.starts_with(b"-----BEGIN CERTIFICATE REQUEST-----")
+        || pem.starts_with(b"-----BEGIN NEW CERTIFICATE REQUEST-----")
+    {
+        let data = pem;
+        if !(data.ends_with(b"-----END CERTIFICATE REQUEST-----")
+            || data.ends_with(b"-----END NEW CERTIFICATE REQUEST-----"))
             || data.windows(11).skip(1).any(|x| x == b"-----BEGIN ")
         {
             return Err("PEM".into());
         }
-        X509Req::from_pem(data)?
+        X509Req::from_pem(data).map_err(|_| "PEM")?
     } else {
-        let r = X509Req::from_der(data)?;
+        let r = X509Req::from_der(data).map_err(|_| "DER")?;
         if r.to_der()? != data {
             return Err("DER".into());
         }
         r
     };
-    let key = req.public_key()?;
-    check_curve(&key)?;
-    if !req.verify(&key)? {
+    let key = req.public_key().map_err(|_| "P-384 required")?;
+    check_curve(&key).map_err(|_| "P-384 required")?;
+    if !req.verify(&key).map_err(|_| "CSR signature")? {
         return Err("CSR signature".into());
     }
     Ok(Request {
@@ -317,6 +321,8 @@ mod tests {
         assert!(csr(&der, "fallback")?
             .key
             .public_eq(&*csr(REQUEST, "fallback")?.key));
+        assert!(csr(&[b"\xef\xbb\xbf  ".as_slice(), REQUEST].concat(), "display").is_ok());
+        assert!(csr(b"-----BEGIN CERTIFICATE-----", "display").is_err());
         *der.last_mut().unwrap() ^= 1;
         assert!(csr(&der, "x").is_err());
         assert!(csr(&[0; 16385], "x").is_err());
@@ -353,7 +359,20 @@ mod tests {
         assert!(Ca::load(&c).err().unwrap().to_string().contains("有効期間"));
         c.root_crl = format!("{dir}/preflight.crl");
         let ca = Ca::load(&c)?;
+        // Upgrade an existing DB with a revoked public key.
+        let legacy = rusqlite::Connection::open(&c.database)?;
+        legacy.execute_batch(include_str!("schema.sql"))?;
+        legacy.execute("INSERT INTO users VALUES('42','alice')", [])?;
+        let spki = fs::read(std::env::var("IUB_TEST_OLD_SPKI")?)?;
+        legacy.execute(
+            "INSERT INTO certificates(serial,uid,der,spki,revoked) VALUES('AA','42',X'00',?,1)",
+            [&spki],
+        )?;
+        drop(legacy);
         let db = db::open(&c, &ca, b"test")?;
+        let legacy_key = PKey::public_key_from_der(&spki)?;
+        assert!(!db::available(&db, &legacy_key, "42", None)?);
+        assert!(!db::available(&db, &legacy_key, "43", None)?);
         let state = State {
             config: c,
             ca,
@@ -389,8 +408,20 @@ mod tests {
         c.database = ":memory:".into();
         c.audit_log = ":memory:".into();
         let ca = Ca::load(&c)?;
-        let db = db::open(&c, &ca, b"test")?;
-        db.execute("INSERT INTO users VALUES('42','alice')", [])?;
+        let full = db::open(&c, &ca, b"test")?;
+        assert!(!db::available(
+            &full,
+            &*ca.issuer.public_key()?,
+            "42",
+            None
+        )?);
+        // The published signing fixture doubles as the user key in this isolated
+        // schema. The production CA key reservation is tested above.
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(
+            "INSERT INTO users VALUES('42','alice'),('43','bob'); SAVEPOINT scenario;",
+        )?;
         use auth::Outcome;
         let auth = auth::Auth {
             db: &db,
@@ -419,24 +450,29 @@ mod tests {
                 .join(""))
         };
         let submit = |sig: &str| auth.verify(None, Some(sig));
-        let sig = sign(auth.enroll(REQUEST, None, 365)?)?;
+        let Outcome::Issued(first, pem) = auth.enroll(REQUEST, None, 365)? else {
+            panic!("CSR-only issue")
+        };
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM proofs", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        assert!(matches!(auth.enroll(REQUEST,None,365)?,Outcome::Text(t) if t==auth::DUPLICATE));
+        let bob = auth::Auth {
+            id: "43",
+            name: "bob",
+            ..auth
+        };
+        assert!(matches!(bob.enroll(REQUEST,None,365)?,Outcome::Text(t) if t==auth::DUPLICATE));
+        assert!(!db::authenticated(&db, &ca, "43"));
+        let sig = sign(auth.verify(None, None)?)?;
         let ttl: i64 = db.query_row("SELECT expires-unixepoch() FROM proofs", [], |r| r.get(0))?;
         assert!((599..=600).contains(&ttl));
         submit("invalid")?;
-        submit(&sig)?;
-        let sig = sign(auth.enroll(REQUEST, None, 365)?)?;
+        assert!(matches!(submit(&sig)?,Outcome::Text(t) if t.contains("期限切れ")));
+        let sig = sign(auth.verify(None, None)?)?;
         db.execute("UPDATE proofs SET expires=0", [])?;
-        submit(&sig)?;
-        assert_eq!(
-            db.query_row("SELECT COUNT(*) FROM certificates", [], |r| r
-                .get::<_, i64>(0))?,
-            0
-        );
-        let sig = sign(auth.enroll(REQUEST, None, 365)?)?;
-        let Outcome::Issued(first, pem) = submit(&sig)? else {
-            panic!("initial issue")
-        };
-        assert!(matches!(submit(&sig)?, Outcome::Text(_)));
+        assert!(matches!(submit(&sig)?,Outcome::Text(t) if t.contains("期限切れ")));
         let cert = X509::from_pem(&pem)?;
         assert!(cert.not_after() <= ca.issuer.not_after());
         assert!(String::from_utf8(cert.to_text()?)?.contains("CA:FALSE"));
@@ -461,18 +497,11 @@ mod tests {
         req.set_pubkey(&ca.key)?;
         req.sign(&ca.key, MessageDigest::sha384())?;
         let data = req.build().to_der()?;
-        let start = || crate::delegate::begin(&db, &c, "42", "alice", &data);
-        let sig = sign(Outcome::Text(start()?))?;
-        crate::delegate::submit(&db, "42", "00")?;
-        crate::delegate::submit(&db, "42", &sig)?;
+        assert!(matches!(auth.enroll(&data,None,365)?,Outcome::Text(t) if t==auth::DUPLICATE));
         assert_eq!(
-            db.query_row("SELECT count(*) FROM delegates", [], |r| r.get::<_, i64>(0))?,
-            0
+            crate::delegate::begin(&db, &c, "42", "alice", &data)?,
+            auth::DUPLICATE
         );
-        let sig = sign(Outcome::Text(start()?))?;
-        crate::delegate::submit(&db, "42", &sig)?;
-        crate::delegate::submit(&db, "42", &sig)?;
-        crate::delegate::test_exchange(&db, &ca, std::path::Path::new(&path))?;
         let Outcome::Issued(second, _) = auth.enroll(REQUEST, Some(&first), 365)? else {
             panic!("same key")
         };
@@ -486,6 +515,7 @@ mod tests {
         submit(&sig)?;
         assert!(db::authenticated(&db, &ca, "42"));
 
+        db.execute_batch("ROLLBACK TO scenario;")?;
         // Simulate a previous registration using a distinct public test key.
         let other = PKey::public_key_from_der(&fs::read(std::env::var("IUB_TEST_OLD_SPKI")?)?)?;
         assert!(!other.public_eq(&ca.key));
@@ -494,15 +524,11 @@ mod tests {
             "INSERT INTO certificates(serial,uid,der,spki) VALUES(?,'42',?,?)",
             rusqlite::params![old, previous.to_der()?, other.public_key_to_der()?],
         )?;
-        db.execute("UPDATE registrations SET serial=?", [&old])?;
-        let sig = sign(auth.enroll(REQUEST, Some(&old), 365)?)?;
-        assert!(db::active(&db, &ca, "42", &old).is_ok());
-        submit("00")?;
-        submit(&sig)?;
-        assert!(db::active(&db, &ca, "42", &old).is_ok());
-        let sig = sign(auth.enroll(REQUEST, Some(&old), 365)?)?;
-        let Outcome::Issued(s, pem) = submit(&sig)? else {
-            panic!("rotation")
+        db.execute("INSERT INTO registrations VALUES('42',?)", [&old])?;
+        db::record_key(&db, &other, "42", &old, None)?;
+        db.execute_batch("SAVEPOINT rotation;")?;
+        let Outcome::Issued(s, pem) = auth.enroll(REQUEST, Some(&old), 365)? else {
+            panic!("CSR-only rotation")
         };
         let cert = X509::from_pem(&pem)?;
         assert!(db::active(&db, &ca, "42", &old).is_err());
@@ -516,6 +542,22 @@ mod tests {
             vec![(s, db.query_row("SELECT unixepoch()", [], |r| r.get(0))?)],
         )?)?;
         assert!(matches!(crl.get_by_cert(&cert), CrlStatus::Revoked(_)));
+        assert!(matches!(auth.enroll(REQUEST,None,365)?,Outcome::Text(t) if t==auth::DUPLICATE));
+        db.execute_batch("ROLLBACK TO rotation;")?;
+        let start = || crate::delegate::begin(&db, &c, "42", "alice", &data);
+        let sig = sign(Outcome::Text(start()?))?;
+        crate::delegate::submit(&db, "42", "00")?;
+        crate::delegate::submit(&db, "42", &sig)?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM delegates", [], |r| r.get::<_, i64>(0))?,
+            0
+        );
+        let sig = sign(Outcome::Text(start()?))?;
+        crate::delegate::submit(&db, "42", &sig)?;
+        crate::delegate::submit(&db, "42", &sig)?;
+        crate::delegate::test_exchange(&db, &ca, std::path::Path::new(&path))?;
+        assert_eq!(start()?, auth::DUPLICATE);
+        assert!(matches!(auth.enroll(REQUEST,None,365)?,Outcome::Text(t) if t==auth::DUPLICATE));
         Ok(())
     }
 }

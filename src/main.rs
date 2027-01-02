@@ -62,11 +62,14 @@ async fn run() -> Result<()> {
             on_error: |err| {
                 Box::pin(async move {
                     if let Some(ctx) = err.ctx() {
-                        let _ = ctx
-                            .send(poise::CreateReply::default().ephemeral(true).content(
-                                "処理できません。認証、権限、入力内容を確認してください。",
-                            ))
-                            .await;
+                        let reason = match &err {
+                            poise::FrameworkError::Command {error,..}=>commands::failure(error),
+                            poise::FrameworkError::ArgumentParse{..}=>"引数の形式が違います。添付ファイルと入力欄を確認してください。",
+                            poise::FrameworkError::CommandStructureMismatch{..}=>"Discord のコマンド定義が古い可能性があります。Discord を再読み込みしてください。",
+                            _=>"コマンド処理に失敗しました。管理者にコマンド名をお知らせください。",
+                        };
+                        eprintln!("/{}: {reason}",ctx.command().qualified_name);
+                        let _=ctx.send(poise::CreateReply::default().ephemeral(true).content(reason)).await;
                     } else {
                         eprintln!("イベント処理またはコマンド登録に失敗しました。")
                     }

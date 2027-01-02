@@ -30,3 +30,10 @@ CREATE TABLE IF NOT EXISTS delegates(
  serial TEXT UNIQUE, cert BLOB, created INTEGER DEFAULT(unixepoch())
 );
 CREATE INDEX IF NOT EXISTS delegate_owner ON delegates(uid,status);
+
+-- One entry per public key. Only the latest certificate can renew in place.
+CREATE TABLE IF NOT EXISTS key_history(
+ fingerprint BLOB PRIMARY KEY NOT NULL,
+ uid TEXT REFERENCES users(id),
+ serial TEXT REFERENCES certificates(serial)
+);

@@ -1,6 +1,6 @@
 //! Root-signed certificates only. No signing keys are used by this module.
 use crate::{
-    auth::{hex, Proof},
+    auth::{hex, valid},
     ca::{self, Ca},
     db, permissions, Config, Data, Result,
 };
@@ -19,6 +19,9 @@ pub fn begin(db: &Connection, c: &Config, id: &str, display: &str, data: &[u8]) 
         return Err("CSR size".into());
     }
     let req = ca::csr(data, display)?;
+    if !db::available(db, &req.key, id, None)? {
+        return Ok(crate::auth::DUPLICATE.into());
+    }
     let mut nonce = [0; 32];
     openssl::rand::rand_bytes(&mut nonce)?;
     let expires: i64 = db.query_row("SELECT unixepoch()+?", [c.challenge_seconds], |r| r.get(0))?;
@@ -34,7 +37,7 @@ pub fn begin(db: &Connection, c: &Config, id: &str, display: &str, data: &[u8]) 
         params![id, req.der, req.cn, msg, expires],
     )?;
     db::audit(db, id, "delegate_start", id)?;
-    Ok(format!("中間 CA 申請です。次の1行を{}秒以内に申請鍵で SHA-384 署名し、/ca delegate signature: に DER 署名の16進表記だけを指定してください。\n```\n{msg}\n```",c.challenge_seconds))
+    crate::auth::instructions(&msg, c.challenge_seconds, true)
 }
 pub fn submit(db: &Connection, id: &str, sig: &str) -> Result<String> {
     let proof = db
@@ -54,7 +57,10 @@ pub fn submit(db: &Connection, id: &str, sig: &str) -> Result<String> {
         .optional()?;
     if let Some((request, cn, msg, true)) = proof {
         let req = ca::csr(&request, &cn)?;
-        if req.cn == cn && Proof::valid(&req.key, &msg, sig).unwrap_or(false) {
+        if req.cn == cn && valid(&req.key, &msg, sig).unwrap_or(false) {
+            if !db::reserve(db, &req.key)? {
+                return Ok(crate::auth::DUPLICATE.into());
+            }
             let rid = hex(&sha256(msg.as_bytes()));
             db.execute(
                 "INSERT INTO delegates(id,uid,cn,request,message,signature,status)

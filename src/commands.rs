@@ -106,13 +106,13 @@ fn response(out: auth::Outcome) -> CreateReply {
     match out {
         auth::Outcome::Text(text) => message(text),
         auth::Outcome::Issued(serial, pem) => file(
-            format!("証明書を発行し認証を登録しました。シリアル番号 {serial} を保存してください。"),
+            format!("発行・登録完了。追加の署名は不要です。証明書とシリアル番号 {serial} を保存してください。"),
             "certificate.pem",
             pem,
         ),
     }
 }
-/// 明示的な再認証を開始するか、申請・更新・再認証の署名を提出します。
+/// 再認証専用です。通常の発行・更新では不要です。
 #[poise::command(slash_command)]
 async fn verify(
     ctx: Context<'_>,
@@ -159,20 +159,32 @@ async fn ca(_: Context<'_>) -> Result<()> {
     Ok(())
 }
 
-async fn fetch(ctx: Context<'_>, att: Attachment) -> Result<Vec<u8>> {
-    if ctx.guild_id().map(|g| g.get()) != Some(ctx.data().config.guild)
-        || !(1..=ctx.data().config.csr_max_bytes).contains(&att.size)
-    {
-        return Err("attachment".into());
-    }
-    let url = reqwest::Url::parse(&att.url)?;
+fn attachment_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "cdn")?;
     if url.scheme() != "https"
         || url.host_str() != Some("cdn.discordapp.com")
-        || !url.path().starts_with("/attachments/")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !(url.path().starts_with("/attachments/")
+            || url.path().starts_with("/ephemeral-attachments/"))
     {
         return Err("cdn".into());
     }
-    let mut response = ctx.data().http.get(url).send().await?.error_for_status()?;
+    Ok(url)
+}
+async fn fetch(ctx: Context<'_>, att: Attachment) -> Result<Vec<u8>> {
+    if ctx.guild_id().map(|g| g.get()) != Some(ctx.data().config.guild) {
+        return Err("guild".into());
+    }
+    if !(1..=ctx.data().config.csr_max_bytes).contains(&att.size) {
+        return Err("attachment".into());
+    }
+    let url = attachment_url(&att.url)?;
+    let mut response = ctx.data().http.get(url).send().await?;
+    if !response.status().is_success() {
+        return Err("download".into());
+    }
     let mut bytes = vec![];
     while let Some(chunk) = response.chunk().await? {
         if bytes.len() + chunk.len() > att.size as usize {
@@ -210,7 +222,7 @@ async fn enroll(
     })
     .await
 }
-/// P-384 CSR で申請します。秘密鍵は送信禁止です。
+/// P-384 CSR で発行と登録を完了します。秘密鍵は送信禁止です。
 #[poise::command(slash_command)]
 async fn issue(
     ctx: Context<'_>,
@@ -506,4 +518,59 @@ fn command_tree() {
             "ca status"
         ]
     );
+}
+
+// Never echo request URLs, arguments, Discord payloads or database errors.
+pub fn failure(error: &Error) -> &'static str {
+    if let Some(e) = error.downcast_ref::<rusqlite::Error>() {
+        return if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+            "対象が見つからないか、閲覧できません。番号と公開設定を確認してください。"
+        } else {
+            "データベース処理に失敗しました。管理者は DB と監査ログの書き込み権限・空き容量を確認してください。"
+        };
+    }
+    if error.is::<reqwest::Error>() {
+        return "Discord から添付を取得できません。Bot の CDN 接続を確認してください。";
+    }
+    if error.is::<serenity::Error>() {
+        return "Discord API の処理に失敗しました。Bot の権限と接続を確認してください。";
+    }
+    if error.is::<openssl::error::ErrorStack>() {
+        return "証明書の暗号処理に失敗しました。管理者は CA と CRL を確認してください。";
+    }
+    match error.to_string().as_str(){
+ "guild"=>"このサーバーでは利用できません。",
+ "member"|"membership"=>"サーバーへの参加情報を確認できません。サーバー内で再実行してください。",
+ "attachment"|"size"|"CSR size"=>"添付サイズが不正です。空ファイルや IUB_CSR_MAX_BYTES の設定上限超過を確認してください。",
+ "cdn"=>"Discord の添付 URL を確認できません。CSR をファイルとして直接添付してください。",
+ "download"=>"Discord が添付の取得を拒否しました。CSR を添付し直してください。",
+ "PEM"|"DER"=>"PKCS#10 CSR を読み取れません。証明書や秘密鍵ではなく、申請用の .csr（PEM または DER）を添付してください。",
+ "P-384 required"=>"CSR の鍵が非対応です。利用者用 ECDSA P-384（secp384r1）鍵で作成した CSR が必要です。",
+ "CSR signature"=>"CSR の署名が不正です。端末で CSR を作り直してください。",
+ "ambiguous CN"|"invalid CN"=>"CSR の CN を確認してください。1 件、64文字以内で前後の空白・制御文字は使えません。",
+ "days"=>"有効日数は 1〜365 の整数で指定してください。",
+ "consent"=>"証明書の記載内容に同意する場合は consent を true にしてください。",
+ "arguments"=>"CSR、署名、申請番号のいずれか一つを指定してください。",
+ "authentication"=>"先に /verify で再認証してください。",
+ "private"|"owner"|"revoke"=>"対象が非公開か、この操作を行う権限がありません。",
+ _=>"処理を完了できませんでした。管理者にコマンド名をお知らせください。",
+ }
+}
+#[test]
+fn attachment_checks_and_safe_diagnostics() {
+    for path in ["attachments", "ephemeral-attachments"] {
+        assert!(attachment_url(&format!(
+            "https://cdn.discordapp.com/{path}/1/2/x.csr?ex=123"
+        ))
+        .is_ok());
+    }
+    for url in [
+        "https://cdn.discordapp.com.example.org/attachments/a",
+        "http://cdn.discordapp.com/attachments/a",
+        "https://cdn.discordapp.com/other/a",
+    ] {
+        assert!(attachment_url(url).is_err());
+    }
+    assert!(!failure(&"sensitive input".into()).contains("sensitive"));
+    assert!(failure(&"P-384 required".into()).contains("P-384"));
 }
